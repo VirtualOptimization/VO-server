@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException
 
 from server.api.v1.deps import get_current_user
 
 from server.core.security import create_access_token
 from server.schemas.auth import (
+    AccountDeleteResponse,
     AuthUserResponse,
     EmailSendCodeRequest,
     EmailSendCodeResponse,
@@ -22,6 +25,7 @@ from server.schemas.auth import (
     SignupRequest,
     SignupResponse,
 )
+from server.services.account_service import delete_user_account
 from server.services.auth_service import (
     authenticate_user,
     create_refresh_token,
@@ -35,6 +39,7 @@ from server.services.auth_service import (
 from shared.models.user import User
 from shared.db import SessionLocal
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -125,3 +130,24 @@ def logout(request: LogoutRequest):
 @router.get("/me", response_model=AuthUserResponse)
 def get_me(user: User = Depends(get_current_user)):
     return _to_auth_user_response(user)
+
+
+@router.delete("/me", response_model=AccountDeleteResponse, summary="회원 탈퇴")
+def delete_me(user: User = Depends(get_current_user)):
+    """Delete the signed-in account with its rooms, furniture and files. Cannot be undone."""
+    db = SessionLocal()
+    try:
+        deleted_count = delete_user_account(db, user.id)
+        return AccountDeleteResponse(
+            message="회원 탈퇴가 완료되었습니다.",
+            deleted_s3_object_count=deleted_count,
+        )
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Failed to delete account user_id=%s", user.id)
+        raise HTTPException(status_code=500, detail="회원 탈퇴를 처리하지 못했습니다. 잠시 후 다시 시도해주세요.") from exc
+    finally:
+        db.close()

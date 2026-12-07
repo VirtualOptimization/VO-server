@@ -75,3 +75,8 @@ class LogoutRequest(BaseModel):
 
 class LogoutResponse(BaseModel):
     message: str
+
+
+class AccountDeleteResponse(BaseModel):
+    message: str
+    deleted_s3_object_count: int

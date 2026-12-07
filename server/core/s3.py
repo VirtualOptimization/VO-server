@@ -131,19 +131,26 @@ def delete_objects(keys: list[str]) -> None:
     """S3 객체 여러 개를 한 번에 삭제한다."""
     if not keys:
         return
-    get_s3_client().delete_objects(
-        Bucket=settings.s3_bucket_name,
-        Delete={"Objects": [{"Key": k} for k in keys]},
-    )
+    client = get_s3_client()
+    # S3 DeleteObjects는 한 번에 1000개까지만 받는다.
+    for start in range(0, len(keys), 1000):
+        response = client.delete_objects(
+            Bucket=settings.s3_bucket_name,
+            Delete={"Objects": [{"Key": k} for k in keys[start:start + 1000]]},
+        )
+        errors = response.get("Errors") or []
+        if errors:
+            raise RuntimeError(f"S3 객체 {len(errors)}개를 삭제하지 못했습니다: {errors[0].get('Key')}")
 
 
 def list_keys(prefix: str) -> list[str]:
-    """S3 prefix 하위의 모든 객체 key 목록을 반환한다."""
-    response = get_s3_client().list_objects_v2(
-        Bucket=settings.s3_bucket_name,
-        Prefix=prefix,
-    )
-    return [obj["Key"] for obj in response.get("Contents", [])]
+    """S3 prefix 하위의 모든 객체 key 목록을 반환한다 (1000개가 넘어도 끝까지)."""
+    paginator = get_s3_client().get_paginator("list_objects_v2")
+    return [
+        obj["Key"]
+        for page in paginator.paginate(Bucket=settings.s3_bucket_name, Prefix=prefix)
+        for obj in page.get("Contents", [])
+    ]
 
 
 def generate_presigned_url(key: str, expires_in: int = 3600, download_name: str | None = None) -> str:
