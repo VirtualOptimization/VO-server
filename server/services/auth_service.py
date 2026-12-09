@@ -22,12 +22,33 @@ from shared.models.user import User
 logger = logging.getLogger(__name__)
 
 EMAIL_CODE_EXPIRE_SECONDS = 5 * 60
+# 6자리 코드를 맞히려면 평균 50만 번이 필요하므로 코드 하나당 5번만 시도할 수 있게 한다.
+EMAIL_CODE_MAX_ATTEMPTS = 5
+# 같은 이메일로 메일을 연달아 보내 V-O 메일 계정을 스팸 발송에 쓰지 못하게 한다.
+EMAIL_CODE_RESEND_INTERVAL_SECONDS = 60
+EMAIL_CODE_DAILY_LIMIT = 10
+# 비밀번호를 연속으로 틀리면 잠시 로그인을 막는다.
+LOGIN_MAX_FAILED_ATTEMPTS = 5
+LOGIN_LOCK_MINUTES = 15
 REFRESH_TOKEN_EXPIRE_DAYS = 30
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _aware(value: datetime) -> datetime:
+    """Treat a timestamp read back without a timezone (SQLite) as UTC."""
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def _too_many_requests(detail: str, retry_after_seconds: int) -> HTTPException:
+    return HTTPException(
+        status_code=429,
+        detail=detail,
+        headers={"Retry-After": str(max(1, retry_after_seconds))},
+    )
 
 
 def _hash_refresh_token(token: str) -> str:
@@ -61,6 +82,25 @@ def create_email_verification_code(db: Session, email: str) -> tuple[str, int]:
     if existing_user is not None:
         raise HTTPException(status_code=409, detail="이미 가입된 이메일입니다.")
 
+    now = _now()
+    recent_sent_at = [
+        _aware(created_at)
+        for (created_at,) in db.query(EmailVerificationCode.created_at)
+        .filter(
+            EmailVerificationCode.email == normalized_email,
+            EmailVerificationCode.purpose == "SIGNUP",
+            EmailVerificationCode.created_at >= now - timedelta(days=1),
+        )
+        .order_by(EmailVerificationCode.created_at.desc())
+    ]
+    if recent_sent_at:
+        wait_seconds = EMAIL_CODE_RESEND_INTERVAL_SECONDS - int((now - recent_sent_at[0]).total_seconds())
+        if wait_seconds > 0:
+            raise _too_many_requests(f"인증번호는 {wait_seconds}초 후에 다시 요청할 수 있습니다.", wait_seconds)
+    if len(recent_sent_at) >= EMAIL_CODE_DAILY_LIMIT:
+        retry_after = int((recent_sent_at[-1] + timedelta(days=1) - now).total_seconds())
+        raise _too_many_requests("오늘 요청할 수 있는 인증번호 횟수를 모두 사용했습니다. 내일 다시 시도해주세요.", retry_after)
+
     code = f"{secrets.randbelow(1_000_000):06d}"
     expires_at = _now() + timedelta(seconds=EMAIL_CODE_EXPIRE_SECONDS)
     verification = EmailVerificationCode(
@@ -90,10 +130,36 @@ def verify_email_code(db: Session, email: str, code: str) -> str:
     )
     if verification is None:
         raise HTTPException(status_code=404, detail="인증번호 요청 내역이 없습니다.")
-    if verification.expires_at < _now():
+    if _aware(verification.expires_at) < _now():
         raise HTTPException(status_code=400, detail="인증번호가 만료되었습니다.")
+
+    # 비교하기 전에 시도 1회를 먼저 원자적으로 차감한다. 동시에 여러 요청을 보내도
+    # 코드 하나당 EMAIL_CODE_MAX_ATTEMPTS번을 넘겨 맞혀 볼 수 없다.
+    reserved = (
+        db.query(EmailVerificationCode)
+        .filter(
+            EmailVerificationCode.id == verification.id,
+            EmailVerificationCode.attempt_count < EMAIL_CODE_MAX_ATTEMPTS,
+        )
+        .update(
+            {EmailVerificationCode.attempt_count: EmailVerificationCode.attempt_count + 1},
+            synchronize_session=False,
+        )
+    )
+    db.commit()
+    if not reserved:
+        raise _too_many_requests(
+            "인증번호를 너무 많이 틀렸습니다. 인증번호를 다시 요청해주세요.", EMAIL_CODE_RESEND_INTERVAL_SECONDS
+        )
+    db.refresh(verification)
+
     if not verify_secret(code, verification.code_hash):
-        raise HTTPException(status_code=400, detail="인증번호가 일치하지 않습니다.")
+        remaining = EMAIL_CODE_MAX_ATTEMPTS - verification.attempt_count
+        if remaining <= 0:
+            raise _too_many_requests(
+                "인증번호를 너무 많이 틀렸습니다. 인증번호를 다시 요청해주세요.", EMAIL_CODE_RESEND_INTERVAL_SECONDS
+            )
+        raise HTTPException(status_code=400, detail=f"인증번호가 일치하지 않습니다. (남은 횟수 {remaining}회)")
 
     verification.verified_at = _now()
     db.commit()
@@ -128,7 +194,7 @@ def create_user_after_email_verification(db: Session, request: SignupRequest) ->
     )
     if verification is None:
         raise HTTPException(status_code=400, detail="이메일 인증이 필요합니다.")
-    if verification.expires_at < _now():
+    if _aware(verification.expires_at) < _now():
         raise HTTPException(status_code=400, detail="이메일 인증이 만료되었습니다.")
 
     user = User(
@@ -150,10 +216,54 @@ def should_return_debug_code() -> bool:
     return settings.email_verification_debug
 
 
+def _locked_response(locked_until: datetime) -> HTTPException:
+    seconds = int((locked_until - _now()).total_seconds())
+    minutes = max(1, -(-seconds // 60))
+    return _too_many_requests(
+        f"비밀번호를 {LOGIN_MAX_FAILED_ATTEMPTS}번 틀려 로그인이 잠겼습니다. {minutes}분 후에 다시 시도해주세요.",
+        seconds,
+    )
+
+
 def authenticate_user(db: Session, login_id: str, password: str) -> User:
     user = db.query(User).filter(User.login_id == login_id.strip()).first()
-    if user is None or not verify_secret(password, user.password_hash):
+    if user is None:
         raise HTTPException(status_code=401, detail="아이디 또는 비밀번호가 일치하지 않습니다.")
+
+    if user.locked_until is not None:
+        locked_until = _aware(user.locked_until)
+        if locked_until > _now():
+            raise _locked_response(locked_until)
+        # 잠금이 풀렸으면 다시 LOGIN_MAX_FAILED_ATTEMPTS번 시도할 수 있다.
+        user.failed_login_count = 0
+        user.locked_until = None
+        db.commit()
+
+    # 비밀번호를 비교하기 전에 시도 1회를 원자적으로 차감한다. 동시에 여러 요청을
+    # 보내도 잠기기 전까지 LOGIN_MAX_FAILED_ATTEMPTS번만 맞혀 볼 수 있다.
+    reserved = (
+        db.query(User)
+        .filter(User.id == user.id, User.failed_login_count < LOGIN_MAX_FAILED_ATTEMPTS)
+        .update({User.failed_login_count: User.failed_login_count + 1}, synchronize_session=False)
+    )
+    db.commit()
+    db.refresh(user)
+    if not reserved:
+        if user.locked_until is None:
+            user.locked_until = _now() + timedelta(minutes=LOGIN_LOCK_MINUTES)
+            db.commit()
+        raise _locked_response(_aware(user.locked_until))
+
+    if not verify_secret(password, user.password_hash):
+        if user.failed_login_count >= LOGIN_MAX_FAILED_ATTEMPTS:
+            user.locked_until = _now() + timedelta(minutes=LOGIN_LOCK_MINUTES)
+            db.commit()
+            raise _locked_response(_aware(user.locked_until))
+        raise HTTPException(status_code=401, detail="아이디 또는 비밀번호가 일치하지 않습니다.")
+
+    user.failed_login_count = 0
+    user.locked_until = None
+    db.commit()
     return user
 
 
@@ -179,7 +289,7 @@ def get_user_by_refresh_token(db: Session, token: str) -> User:
         raise HTTPException(status_code=401, detail="유효하지 않은 refresh token입니다.")
     if refresh_token.revoked_at is not None:
         raise HTTPException(status_code=401, detail="폐기된 refresh token입니다.")
-    if refresh_token.expires_at < _now():
+    if _aware(refresh_token.expires_at) < _now():
         raise HTTPException(status_code=401, detail="만료된 refresh token입니다.")
 
     return refresh_token.user
