@@ -44,6 +44,7 @@ def test_fit_me_accepts_existing_token(client):
 
 def test_fit_has_own_docs_and_existing_api_stays(client):
     spec = client.get("/fit/openapi.json").json()
-    assert set(spec["paths"]) == {"/health", "/me"}
+    assert {"/health", "/me", "/criteria", "/rooms/{room_id}/check"} <= set(spec["paths"])
+    assert not any(path.startswith("/api") for path in spec["paths"])
     assert client.get("/health").json() == {"status": "ok"}
     assert "/api/auth/login" in client.get("/openapi.json").json()["paths"]

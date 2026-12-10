@@ -81,11 +81,17 @@ def _protrusion(optimizer: CanonicalLayoutOptimizer, corners: np.ndarray) -> flo
 
 
 def _overlapping_pairs(optimizer: CanonicalLayoutOptimizer, coords: np.ndarray, footprints: list[np.ndarray]) -> int:
+    return len(overlapping_pair_list(optimizer, coords, footprints))
+
+
+def overlapping_pair_list(
+    optimizer: CanonicalLayoutOptimizer, coords: np.ndarray, footprints: list[np.ndarray]
+) -> list[tuple[int, int]]:
     """Furniture pairs overlapping beyond the tolerance, judged like _collision_penetration:
     a chair tucked under its own desk/table only counts past its allowance, and two
     chairs sharing one desk are never counted."""
     ids = {f["id"]: idx for idx, f in enumerate(optimizer.furnitures)}
-    count = 0
+    pairs: list[tuple[int, int]] = []
     for i in range(optimizer.num_f):
         for j in range(i + 1, optimizer.num_f):
             if optimizer._vertically_apart(i, j):
@@ -105,8 +111,8 @@ def _overlapping_pairs(optimizer: CanonicalLayoutOptimizer, coords: np.ndarray, 
                     CHAIR_TUCK_RATIO * float(optimizer.furnitures[chair]["extent"][1]),
                 )
             if depth > PLACEMENT_FEEDBACK_TOLERANCE_M:
-                count += 1
-    return count
+                pairs.append((i, j))
+    return pairs
 
 
 def _inside(points: np.ndarray, corners: np.ndarray) -> np.ndarray:
