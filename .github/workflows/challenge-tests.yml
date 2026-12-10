@@ -7,6 +7,7 @@ on:
       - 'workers/optimizer/**'
       - 'tests/test_event*'
       - 'tests/test_layout_scoring.py'
+      - 'tests/test_fit*'
       - 'requirements-test.txt'
       - '.github/workflows/challenge-tests.yml'
   push:
