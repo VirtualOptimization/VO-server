@@ -7,6 +7,7 @@ on:
       - 'workers/optimizer/**'
       - 'tests/test_event*'
       - 'tests/test_layout_scoring.py'
+      - 'tests/test_fit*'
       - 'requirements-test.txt'
       - '.github/workflows/challenge-tests.yml'
   push:
@@ -27,4 +28,4 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-test.txt
       - run: pip install -r requirements-test.txt
-      - run: python -m pytest tests/test_event_api.py tests/test_event_rules.py tests/test_layout_scoring.py tests/test_auth_limits_and_account_delete.py -q
+      - run: python -m pytest tests/test_event_api.py tests/test_event_rules.py tests/test_layout_scoring.py tests/test_auth_limits_and_account_delete.py tests/test_fit_app.py tests/test_fit_check.py -q

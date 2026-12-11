@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from server.api.v1.router import router as v1_router
 from server.core.config import settings
+from server.fit.app import fit_app
 
 
 @asynccontextmanager
@@ -35,6 +36,9 @@ app.add_middleware(
 )
 
 app.include_router(v1_router, prefix="/api")
+
+# 새 기획 API: 같은 주소, 별도 앱·별도 Swagger(/fit/docs)
+app.mount("/fit", fit_app)
 
 
 @app.get("/health")
