@@ -5,9 +5,17 @@
 변환은 server/fit/frames.py가 맡는다.
 
 판정 계산은 채점·최적화와 같은 함수(workers/optimizer)를 써서 결과가 서로 어긋나지 않게 한다.
+
+실제 스캔에는 오차가 있어 두 가지를 더 맞춘다.
+- RoomPlan은 L자 책상 하나를 테이블 여러 조각으로 나눠 인식한다. 허용 오차(3cm) 안으로
+  맞닿은 테이블 조각은 한 책상으로 보고, 그 책상의 의자는 어느 조각 아래로 들어가도 된다.
+- 사용 공간도 겹침과 같은 허용 오차를 둔다: 옆으로 3cm 안쪽으로 걸친 가구는 막지 않는다.
+사용 공간은 면을 5cm 폭으로 잘라 조각마다 트인 깊이를 잰다. 일부만 막혀 기준 깊이만큼의
+폭이 트여 있으면 쓸 수는 있으니 주의로 본다.
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -16,10 +24,11 @@ from server.fit import criteria as C
 from workers.optimizer import lh_principles as lh
 from workers.optimizer.layout import CanonicalLayoutOptimizer
 from workers.optimizer.scoring import (
+    CHAIR_TUCK_RATIO,
+    PROBE_STEP_M,
     USE_CLEARANCE,
     _coords,
     _footprints,
-    _free_depth,
     _protrusion,
     overlapping_pair_list,
 )
@@ -27,6 +36,7 @@ from workers.optimizer.scoring import (
 Polygon = list[list[float]]
 
 _CODE_PRIORITY = {"collision": 0, "out_of_room": 1, "door_swing": 2}
+_TABLE_TYPES = {"table", "desk"}
 _ROLE_NAMES = {"desk": "책상", "wardrobe": "옷장", "low_storage": "수납장", "single_bed": "침대"}
 
 
@@ -103,17 +113,150 @@ def _required_strip(center: np.ndarray, footprint: np.ndarray, direction: np.nda
     return _poly([near - lateral * half, near + lateral * half, far + lateral * half, far - lateral * half])
 
 
-def _blockers(optimizer, index: int, strip: np.ndarray, footprints, ids: list[str]) -> list[int]:
-    """Pieces standing in the space `index` needs (the same exclusions as _free_depth)."""
-    by_id = {f["id"]: k for k, f in enumerate(optimizer.furnitures)}
-    return [
+def _area(poly) -> float:
+    pts = np.asarray(poly, dtype=float)
+    if len(pts) < 3:
+        return 0.0
+    return 0.5 * abs(float(np.dot(pts[:, 0], np.roll(pts[:, 1], -1)) - np.dot(pts[:, 1], np.roll(pts[:, 0], -1))))
+
+
+def _grow(footprint: np.ndarray, margin: float) -> np.ndarray:
+    """The rectangle `footprint` pushed outward by `margin` on every side."""
+    fp = np.asarray(footprint, dtype=float)
+    u = fp[1] - fp[0]
+    v = fp[2] - fp[1]
+    u, v = u / max(np.linalg.norm(u), 1e-12), v / max(np.linalg.norm(v), 1e-12)
+    center = fp.mean(axis=0)
+    return np.array([p + margin * (np.sign((p - center) @ u) * u + np.sign((p - center) @ v) * v) for p in fp])
+
+
+def _table_groups(optimizer, footprints) -> list[int]:
+    """Group id per piece: table pieces touching within the tolerance share one id (one desk)."""
+    items = optimizer.furnitures
+    parent = list(range(len(items)))
+
+    def find(k: int) -> int:
+        while parent[k] != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+
+    tables = [k for k, f in enumerate(items) if f.get("type") in _TABLE_TYPES]
+    for a_pos, a in enumerate(tables):
+        for b in tables[a_pos + 1:]:
+            if optimizer._vertically_apart(a, b):
+                continue
+            # 3cm 넘게 겹치면 충돌이지 한 책상이 아니다.
+            if CanonicalLayoutOptimizer._sat_penetration(footprints[a], footprints[b]) > C.TOLERANCE_M:
+                continue
+            if CanonicalLayoutOptimizer._sat_penetration(_grow(footprints[a], C.TOLERANCE_M), footprints[b]) > 1e-6:
+                parent[find(a)] = find(b)
+    return [find(k) for k in range(len(items))]
+
+
+def _chair_supports(optimizer, groups: list[int]) -> dict[int, set[int]]:
+    """For each chair paired to a desk/table: every piece of that desk."""
+    items = optimizer.furnitures
+    by_id = {f["id"]: k for k, f in enumerate(items)}
+    supports: dict[int, set[int]] = {}
+    for c, f in enumerate(items):
+        k = by_id.get(f.get("pair_with")) if f.get("type") == "chair" else None
+        if k is not None:
+            supports[c] = {m for m in range(len(items)) if groups[m] == groups[k]}
+    return supports
+
+
+def _related(optimizer, i: int, j: int, groups, supports, by_id) -> bool:
+    """Pieces that are meant to sit together: a chair and its desk, or two pieces of one desk."""
+    if optimizer._is_paired_relationship(i, j, by_id):
+        return True
+    if groups[i] == groups[j] and optimizer.furnitures[i].get("type") in _TABLE_TYPES:
+        return True
+    return j in supports.get(i, ()) or i in supports.get(j, ())
+
+
+def _collisions(optimizer, coords, footprints, supports) -> list[tuple[int, int]]:
+    """overlapping_pair_list, plus the chair allowance under every piece of its desk."""
+    items = optimizer.furnitures
+    kept = []
+    for i, j in overlapping_pair_list(optimizer, coords, footprints):
+        chair, support = (i, j) if items[i].get("type") == "chair" else (j, i)
+        if items[chair].get("type") == "chair" and support in supports.get(chair, ()):
+            depth = CanonicalLayoutOptimizer._sat_penetration(footprints[chair], footprints[support]) - max(
+                optimizer._allowed_chair_support_penetration(
+                    items[chair], coords[chair], items[support], coords[support]
+                ),
+                CHAIR_TUCK_RATIO * float(items[chair]["extent"][1]),
+            )
+            if depth <= C.TOLERANCE_M:
+                continue
+        kept.append((i, j))
+    return kept
+
+
+def _room_limit(optimizer, points, direction: np.ndarray) -> float:
+    """How far the points can move along `direction` before leaving the room rectangle."""
+    limit = math.inf
+    for p in points:
+        for axis, size in ((0, optimizer.room_width), (1, optimizer.room_depth)):
+            if p[axis] < -C.TOLERANCE_M or p[axis] > size + C.TOLERANCE_M:
+                return 0.0
+            if direction[axis] > 1e-9:
+                limit = min(limit, (size - p[axis]) / direction[axis])
+            elif direction[axis] < -1e-9:
+                limit = min(limit, -p[axis] / direction[axis])
+    return max(0.0, limit)
+
+
+def _face_profile(optimizer, i, coords, footprints, direction, needed, related):
+    """Free depth (5cm steps, up to `needed`) of each 5cm slice of the face toward `direction`.
+
+    The face is narrowed by the tolerance at both ends, so a neighbour overlapping
+    it sideways by scan noise does not block it. Returns (depths, slice width, blockers).
+    """
+    center = coords[i, :2]
+    lateral = np.array([-direction[1], direction[0]])
+    offsets = footprints[i] - center
+    reach = float((offsets @ direction).max())
+    half = max(float(np.abs(offsets @ lateral).max()) - C.TOLERANCE_M, PROBE_STEP_M / 2.0)
+    near = center + direction * reach
+
+    def strip(a: float, b: float) -> np.ndarray:
+        return np.array([
+            near + lateral * a, near + lateral * b,
+            near + lateral * b + direction * needed, near + lateral * a + direction * needed,
+        ])
+
+    blockers = [
         j for j, other in enumerate(footprints)
-        if j != index
+        if j != i
         and not optimizer._is_wall_mounted(j)
-        and not optimizer._vertically_apart(index, j)
-        and not optimizer._is_paired_relationship(index, j, by_id)
-        and CanonicalLayoutOptimizer._sat_penetration(strip, other) > 1e-3
+        and not optimizer._vertically_apart(i, j)
+        and not related(i, j)
+        and CanonicalLayoutOptimizer._sat_penetration(strip(-half, half), other) > 1e-3
     ]
+    count = max(1, math.ceil(2.0 * half / PROBE_STEP_M - 1e-9))
+    edges = np.linspace(-half, half, count + 1)
+    depths = []
+    for a, b in zip(edges[:-1], edges[1:]):
+        depth = min(needed, _room_limit(optimizer, [near + lateral * a, near + lateral * b], direction))
+        piece = strip(a, b)
+        for j in blockers:
+            hit = _clip(footprints[j], piece)
+            if _area(hit) > 1e-6:
+                depth = min(depth, max(0.0, min((np.asarray(q) - near) @ direction for q in hit)))
+        # 채점(_free_depth)과 같은 5cm 단위로 잰다.
+        depths.append(math.floor(depth / PROBE_STEP_M + 1e-6) * PROBE_STEP_M)
+    return depths, 2.0 * half / count, blockers
+
+
+def _clear_width(depths: list[float], slice_width: float, needed: float) -> float:
+    """Widest run of neighbouring slices that are free to the full depth."""
+    best = run = 0
+    for d in depths:
+        run = run + 1 if d >= needed - 1e-9 else 0
+        best = max(best, run)
+    return best * slice_width
 
 
 def judge_problem(problem: dict[str, Any], focus_id: str | None = None) -> dict[str, Any]:
@@ -130,10 +273,17 @@ def judge_problem(problem: dict[str, Any], focus_id: str | None = None) -> dict[
     roles = [lh.role(f, items) for f in items]
     names = [_name(f, r) for f, r in zip(items, roles)]
     ids = [str(f["id"]) for f in items]
+    by_id = {f["id"]: k for k, f in enumerate(items)}
+    groups = _table_groups(optimizer, footprints)
+    supports = _chair_supports(optimizer, groups)
+
+    def related(i: int, j: int) -> bool:
+        return _related(optimizer, i, j, groups, supports, by_id)
+
     issues: list[dict[str, Any]] = []
 
     # 1. 충돌: 가구끼리 겹침
-    for i, j in overlapping_pair_list(optimizer, coords, footprints):
+    for i, j in _collisions(optimizer, coords, footprints, supports):
         message = f"{C.josa(names[j], '과/와')} 겹쳐요" if focus_id == ids[i] else f"{C.josa(names[i], '과/와')} 겹쳐요"
         if focus_id not in (ids[i], ids[j]):
             message = f"{C.josa(names[i], '과/와')} {C.josa(names[j], '이/가')} 겹쳐요"
@@ -175,18 +325,27 @@ def judge_problem(problem: dict[str, Any], focus_id: str | None = None) -> dict[
         lateral = np.array([-front[1], front[0]])
         # 앞을 쓰는 가구도 상자 모양이라 앞뒤가 바뀌어 보일 수 있어, 채점과 같이 더 나은 쪽을 본다.
         directions = [front, -front] if side == "front" else [lateral, -lateral]
-        got, direction = max(
-            ((_free_depth(optimizer, i, coords, footprints, d, needed), d) for d in directions),
-            key=lambda pair: pair[0],
-        )
+        best = None
+        for d in directions:
+            depths, width, blockers = _face_profile(optimizer, i, coords, footprints, d, needed, related)
+            got, clear = min(depths), _clear_width(depths, width, needed)
+            key = (got >= needed - 1e-9, clear >= needed - 1e-9, got, clear)
+            if best is None or key > best[0]:
+                best = (key, d, got, clear, blockers)
+        _, direction, got, clear, blockers = best
         if got >= needed - 1e-9:
             continue
-        level = C.FAIL if got <= 1e-9 else C.CAUTION
         strip = _required_strip(coords[i, :2], footprints[i], direction, needed)
+        if clear >= needed - 1e-9:
+            # 면 일부만 막혀 기준 깊이만큼의 폭이 트여 있으면 쓸 수는 있다.
+            level = C.CAUTION
+            detail = f"{label} 공간 일부가 막혔어요 (트인 폭 {round(clear * 100)}cm, 기준 {round(needed * 100)}cm)"
+        else:
+            level = C.FAIL if got <= 1e-9 else C.CAUTION
+            detail = f"{label} 공간 {round(got * 100)}cm (기준 {round(needed * 100)}cm)"
         issues.append(_issue(
-            criterion, level, blocked_message if level == C.FAIL else tight_message,
-            f"{label} 공간 {round(got * 100)}cm (기준 {round(needed * 100)}cm)",
-            [ids[i], *(ids[j] for j in _blockers(optimizer, i, np.array(strip), footprints, ids))], strip,
+            criterion, level, blocked_message if level == C.FAIL else tight_message, detail,
+            [ids[i], *(ids[j] for j in blockers)], strip,
         ))
 
     for issue in issues:
