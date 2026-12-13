@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from server.api.v1.endpoints.rooms_edit import _load_json_from_s3_uri, _patch_objects, _unity_layout_uri
 from server.fit.frames import IOS, UNITY, Frames, build_frames
-from server.fit.judge import judge_problem
+from server.fit.judge import judge_problem, zones_problem
 from server.services.layout_scoring import room_frame
 from server.services.transform import build_layout_problem, convert_roomplan_to_optimizer_payload
 from server.services.transform.unity_roomplan import (
@@ -126,5 +126,27 @@ def check_layout(
     logger.info(
         "fit.check level=%s issues=%d focus=%s elapsed_ms=%.1f",
         result["level"], len(result["issues"]), focus_identifier, elapsed_ms,
+    )
+    return result
+
+
+def zones_layout(base: BaseLayouts, space: str) -> dict[str, Any]:
+    """저장된 배치에서 VR이 바닥에 그릴 영역: 가구별 사용 공간, 문 열리는 영역, 문제 영역."""
+    started = time.perf_counter()
+    problem = build_layout_problem(convert_roomplan_to_optimizer_payload(base.ios, frame_src=base.frame))
+    result = zones_problem(problem)
+    for item in result["items"]:
+        item["use_zone"] = base.frames.convert(item["use_zone"], space)
+    for door in result["doors"]:
+        door["swing_zone"] = base.frames.convert(door["swing_zone"], space)
+    for issue in result["issues"]:
+        issue["region"] = base.frames.convert(issue["region"], space)
+        issue["involves_focus"] = False
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+    result["coordinate_space"] = space
+    result["elapsed_ms"] = elapsed_ms
+    logger.info(
+        "fit.zones items=%d doors=%d issues=%d elapsed_ms=%.1f",
+        len(result["items"]), len(result["doors"]), len(result["issues"]), elapsed_ms,
     )
     return result
