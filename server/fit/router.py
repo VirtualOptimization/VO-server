@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import asyncio
 
-from fastapi import APIRouter, Depends
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 
 from server.api.v1.deps import get_current_user
 from server.fit import criteria
-from server.fit.schemas import CheckRequest, CheckResponse, Rule
-from server.fit.service import check_layout, load_base, owned_version
+from server.fit.schemas import CheckRequest, CheckResponse, Rule, ZonesResponse
+from server.fit.service import check_layout, load_base, owned_version, zones_layout
 from shared.db import SessionLocal
 from shared.models.user import User
 
@@ -53,3 +55,27 @@ async def check(room_id: int, payload: CheckRequest, user: User = Depends(get_cu
     return await asyncio.to_thread(
         check_layout, base, payload.ios_objects, payload.objects, payload.focus_identifier
     )
+
+
+@router.get(
+    "/rooms/{room_id}/versions/{version_id}/zones",
+    response_model=ZonesResponse,
+    summary="VR용 영역",
+)
+async def zones(
+    room_id: int,
+    version_id: int,
+    space: Literal["unity", "ios"] = Query("unity", description="돌려받을 좌표계"),
+    user: User = Depends(get_current_user),
+):
+    """저장된 배치에서 바닥에 그릴 영역을 돌려준다.
+
+    가구마다 쓰려면 비어 있어야 하는 영역(판정 색 포함), 문이 열리는 영역, 즉시 판정과 같은 문제 목록.
+    """
+    db = SessionLocal()
+    try:
+        version = owned_version(db, user.id, room_id, version_id)
+        base = await load_base(db, version, need_unity=False)
+    finally:
+        db.close()
+    return await asyncio.to_thread(zones_layout, base, space)

@@ -49,3 +49,30 @@ class CheckResponse(BaseModel):
     issues: list[Issue] = Field(description="중요한 순서로 정렬")
     coordinate_space: Literal["ios", "unity"]
     elapsed_ms: float
+
+
+class UseZone(BaseModel):
+    identifier: str
+    name: str = Field(description="가구 이름 (침대, 책상 …)")
+    level: Level = Field(description="이 가구의 사용 공간 판정. 즉시 판정과 같은 기준")
+    rule: Rule
+    free_m: float = Field(description="면 전체가 트인 깊이 (m)")
+    clear_width_m: float = Field(description="기준 깊이까지 이어서 트인 폭 (m)")
+    blocked_by: list[str] = Field(description="이 공간에 들어와 있는 가구")
+    use_zone: list[list[float]] = Field(description="가구를 쓰려면 비어 있어야 하는 바닥 영역 [x, z]")
+
+
+class DoorZone(BaseModel):
+    identifier: str
+    swing_zone: list[list[float]] = Field(description="문이 열리는 바닥 영역 [x, z]")
+    rule: Rule
+
+
+class ZonesResponse(BaseModel):
+    level: Level = Field(description="방 전체 판정 (저장된 배치 기준)")
+    message: str
+    items: list[UseZone]
+    doors: list[DoorZone]
+    issues: list[Issue] = Field(description="즉시 판정과 같은 형식")
+    coordinate_space: Literal["ios", "unity"]
+    elapsed_ms: float

@@ -16,7 +16,8 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Callable
 
 import numpy as np
 
@@ -259,6 +260,114 @@ def _clear_width(depths: list[float], slice_width: float, needed: float) -> floa
     return best * slice_width
 
 
+@dataclass
+class _Scene:
+    """One layout prepared for judging: geometry, roles and which pieces belong together."""
+
+    optimizer: CanonicalLayoutOptimizer
+    coords: np.ndarray
+    footprints: list[np.ndarray]
+    roles: list[str]
+    names: list[str]
+    ids: list[str]
+    supports: dict[int, set[int]]
+    related: Callable[[int, int], bool] = field(repr=False)
+
+    @property
+    def items(self) -> list[dict[str, Any]]:
+        return self.optimizer.furnitures
+
+
+def _scene(problem: dict[str, Any]) -> _Scene:
+    optimizer = CanonicalLayoutOptimizer(problem)
+    items = optimizer.furnitures
+    coords = _coords(optimizer)
+    footprints = _footprints(optimizer, coords)
+    roles = [lh.role(f, items) for f in items]
+    by_id = {f["id"]: k for k, f in enumerate(items)}
+    groups = _table_groups(optimizer, footprints)
+    supports = _chair_supports(optimizer, groups)
+    return _Scene(
+        optimizer=optimizer,
+        coords=coords,
+        footprints=footprints,
+        roles=roles,
+        names=[_name(f, r) for f, r in zip(items, roles)],
+        ids=[str(f["id"]) for f in items],
+        supports=supports,
+        related=lambda i, j: _related(optimizer, i, j, groups, supports, by_id),
+    )
+
+
+@dataclass
+class _UseSpace:
+    """How much of the space piece `index` needs to be used is free, on its better side."""
+
+    index: int
+    criterion: C.Criterion
+    label: str
+    needed: float
+    got: float          # 면 전체가 트인 깊이
+    clear: float        # 기준 깊이까지 이어서 트인 폭
+    blockers: list[int]
+    zone: Polygon       # 필요한 바닥 영역 (방 좌표)
+
+    @property
+    def level(self) -> str:
+        if self.got >= self.needed - 1e-9:
+            return C.OK
+        if self.clear >= self.needed - 1e-9:
+            return C.CAUTION  # 면 일부만 막혀 기준 깊이만큼의 폭이 트여 있으면 쓸 수는 있다.
+        return C.FAIL if self.got <= 1e-9 else C.CAUTION
+
+    @property
+    def detail(self) -> str:
+        if self.got < self.needed - 1e-9 and self.clear >= self.needed - 1e-9:
+            return f"{self.label} 공간 일부가 막혔어요 (트인 폭 {round(self.clear * 100)}cm, 기준 {round(self.needed * 100)}cm)"
+        return f"{self.label} 공간 {round(self.got * 100)}cm (기준 {round(self.needed * 100)}cm)"
+
+
+def _use_space(scene: _Scene, i: int) -> _UseSpace | None:
+    rule = USE_CLEARANCE.get(scene.roles[i])
+    if rule is None or scene.optimizer._is_wall_mounted(i):
+        return None
+    side, needed, label = rule
+    item = scene.items[i]
+    front = scene.optimizer._world_front(item, float(scene.coords[i, 3]))
+    lateral = np.array([-front[1], front[0]])
+    # 앞을 쓰는 가구도 상자 모양이라 앞뒤가 바뀌어 보일 수 있어, 채점과 같이 더 나은 쪽을 본다.
+    directions = [front, -front] if side == "front" else [lateral, -lateral]
+    best = None
+    for d in directions:
+        depths, width, blockers = _face_profile(
+            scene.optimizer, i, scene.coords, scene.footprints, d, needed, scene.related
+        )
+        got, clear = min(depths), _clear_width(depths, width, needed)
+        key = (got >= needed - 1e-9, clear >= needed - 1e-9, got, clear)
+        if best is None or key > best[0]:
+            best = (key, d, got, clear, blockers)
+    _, direction, got, clear, blockers = best
+    return _UseSpace(
+        index=i,
+        criterion=C.USE_SPACE[scene.roles[i]][0],
+        label=label,
+        needed=needed,
+        got=got,
+        clear=clear,
+        blockers=blockers,
+        zone=_required_strip(scene.coords[i, :2], scene.footprints[i], direction, needed),
+    )
+
+
+def _doors(scene: _Scene) -> list[tuple[dict[str, Any], np.ndarray]]:
+    optimizer = scene.optimizer
+    return [
+        (e, optimizer._door_clearance_polygon(e))
+        for e in optimizer.fixed_elements
+        if e.get("type") == "door" and e.get("wall") in lh.ABSOLUTE_WALLS
+    ]
+
+
 def judge_problem(problem: dict[str, Any], focus_id: str | None = None) -> dict[str, Any]:
     """Return the overall level, the one message to show, and every issue found.
 
@@ -266,24 +375,15 @@ def judge_problem(problem: dict[str, Any], focus_id: str | None = None) -> dict[
     from issues that involve that piece; problems elsewhere in the room are still
     listed but do not turn the new piece red.
     """
-    optimizer = CanonicalLayoutOptimizer(problem)
-    items = optimizer.furnitures
-    coords = _coords(optimizer)
-    footprints = _footprints(optimizer, coords)
-    roles = [lh.role(f, items) for f in items]
-    names = [_name(f, r) for f, r in zip(items, roles)]
-    ids = [str(f["id"]) for f in items]
-    by_id = {f["id"]: k for k, f in enumerate(items)}
-    groups = _table_groups(optimizer, footprints)
-    supports = _chair_supports(optimizer, groups)
+    return _judge(_scene(problem), focus_id)
 
-    def related(i: int, j: int) -> bool:
-        return _related(optimizer, i, j, groups, supports, by_id)
 
+def _judge(scene: _Scene, focus_id: str | None) -> dict[str, Any]:
+    optimizer, footprints, names, ids = scene.optimizer, scene.footprints, scene.names, scene.ids
     issues: list[dict[str, Any]] = []
 
     # 1. 충돌: 가구끼리 겹침
-    for i, j in _collisions(optimizer, coords, footprints, supports):
+    for i, j in _collisions(optimizer, scene.coords, footprints, scene.supports):
         message = f"{C.josa(names[j], '과/와')} 겹쳐요" if focus_id == ids[i] else f"{C.josa(names[i], '과/와')} 겹쳐요"
         if focus_id not in (ids[i], ids[j]):
             message = f"{C.josa(names[i], '과/와')} {C.josa(names[j], '이/가')} 겹쳐요"
@@ -302,9 +402,7 @@ def judge_problem(problem: dict[str, Any], focus_id: str | None = None) -> dict[
             ))
 
     # 3. 문 회전 영역
-    doors = [e for e in optimizer.fixed_elements if e.get("type") == "door" and e.get("wall") in lh.ABSOLUTE_WALLS]
-    for door in doors:
-        zone = optimizer._door_clearance_polygon(door)
+    for door, zone in _doors(scene):
         for i, fp in enumerate(footprints):
             if optimizer._is_wall_mounted(i):
                 continue
@@ -315,37 +413,14 @@ def judge_problem(problem: dict[str, Any], focus_id: str | None = None) -> dict[
                 ))
 
     # 4. 사용 공간: 가구를 쓰는 데 필요한 앞·옆 공간
-    for i, item in enumerate(items):
-        rule = USE_CLEARANCE.get(roles[i])
-        if rule is None or optimizer._is_wall_mounted(i):
+    for i in range(len(scene.items)):
+        use = _use_space(scene, i)
+        if use is None or use.level == C.OK:
             continue
-        side, needed, label = rule
-        criterion, tight_message, blocked_message = C.USE_SPACE[roles[i]]
-        front = optimizer._world_front(item, float(coords[i, 3]))
-        lateral = np.array([-front[1], front[0]])
-        # 앞을 쓰는 가구도 상자 모양이라 앞뒤가 바뀌어 보일 수 있어, 채점과 같이 더 나은 쪽을 본다.
-        directions = [front, -front] if side == "front" else [lateral, -lateral]
-        best = None
-        for d in directions:
-            depths, width, blockers = _face_profile(optimizer, i, coords, footprints, d, needed, related)
-            got, clear = min(depths), _clear_width(depths, width, needed)
-            key = (got >= needed - 1e-9, clear >= needed - 1e-9, got, clear)
-            if best is None or key > best[0]:
-                best = (key, d, got, clear, blockers)
-        _, direction, got, clear, blockers = best
-        if got >= needed - 1e-9:
-            continue
-        strip = _required_strip(coords[i, :2], footprints[i], direction, needed)
-        if clear >= needed - 1e-9:
-            # 면 일부만 막혀 기준 깊이만큼의 폭이 트여 있으면 쓸 수는 있다.
-            level = C.CAUTION
-            detail = f"{label} 공간 일부가 막혔어요 (트인 폭 {round(clear * 100)}cm, 기준 {round(needed * 100)}cm)"
-        else:
-            level = C.FAIL if got <= 1e-9 else C.CAUTION
-            detail = f"{label} 공간 {round(got * 100)}cm (기준 {round(needed * 100)}cm)"
+        _, tight_message, blocked_message = C.USE_SPACE[scene.roles[i]]
         issues.append(_issue(
-            criterion, level, blocked_message if level == C.FAIL else tight_message, detail,
-            [ids[i], *(ids[j] for j in blockers)], strip,
+            use.criterion, use.level, blocked_message if use.level == C.FAIL else tight_message, use.detail,
+            [ids[i], *(ids[j] for j in use.blockers)], use.zone,
         ))
 
     for issue in issues:
@@ -359,3 +434,33 @@ def judge_problem(problem: dict[str, Any], focus_id: str | None = None) -> dict[
     level = min((it["level"] for it in relevant), key=C.LEVEL_ORDER.__getitem__, default=C.OK)
     message = relevant[0]["message"] if relevant else C.OK_MESSAGE
     return {"level": level, "message": message, "issues": issues}
+
+
+def zones_problem(problem: dict[str, Any]) -> dict[str, Any]:
+    """Floor areas to draw in VR: each piece's use space, each door's swing, and the issues.
+
+    Every piece with a use-space rule gets its zone, whether or not it is free,
+    with the same level the judge gives it, so VR can colour it directly.
+    """
+    scene = _scene(problem)
+    items = []
+    for i in range(len(scene.items)):
+        use = _use_space(scene, i)
+        if use is None:
+            continue
+        items.append({
+            "identifier": scene.ids[i],
+            "name": scene.names[i],
+            "level": use.level,
+            "rule": _rule(use.criterion),
+            "free_m": round(use.got, 2),
+            "clear_width_m": round(use.clear, 2),
+            "blocked_by": [scene.ids[j] for j in use.blockers],
+            "use_zone": use.zone,
+        })
+    doors = [
+        {"identifier": str(door.get("id", "door")), "swing_zone": _poly(zone), "rule": _rule(C.DOOR_SWING)}
+        for door, zone in _doors(scene)
+    ]
+    judged = _judge(scene, None)
+    return {"level": judged["level"], "message": judged["message"], "items": items, "doors": doors, "issues": judged["issues"]}
