@@ -280,8 +280,12 @@ class _Scene:
 
 def _scene(problem: dict[str, Any]) -> _Scene:
     optimizer = CanonicalLayoutOptimizer(problem)
+    return _scene_at(optimizer, _coords(optimizer))
+
+
+def _scene_at(optimizer: CanonicalLayoutOptimizer, coords: np.ndarray) -> _Scene:
+    """The same room with the pieces at `coords` (rows of x, y, height, theta)."""
     items = optimizer.furnitures
-    coords = _coords(optimizer)
     footprints = _footprints(optimizer, coords)
     roles = [lh.role(f, items) for f in items]
     by_id = {f["id"]: k for k, f in enumerate(items)}

@@ -76,3 +76,41 @@ class ZonesResponse(BaseModel):
     issues: list[Issue] = Field(description="즉시 판정과 같은 형식")
     coordinate_space: Literal["ios", "unity"]
     elapsed_ms: float
+
+
+class SuggestRequest(CheckRequest):
+    focus_identifier: str = Field(description="들이려는 새 가구. 이 가구 자리는 그대로 두고 다른 가구를 옮겨요")
+
+
+class Move(BaseModel):
+    identifier: str
+    name: str = Field(description="가구 이름 (책상, 침대 …)")
+    center: list[float] = Field(description="옮긴 뒤 중심 [x, y, z] (요청과 같은 좌표계)")
+    rotation: list[float] | None = Field(description="회전 (옮기기 전과 같음)")
+    offset: list[float] = Field(description="바닥에서 옮기는 양 [x, z] (m)")
+    distance_m: float
+    carried: bool = Field(description="짝인 책상을 따라 같이 움직이는 의자면 true")
+
+
+class CheckResult(BaseModel):
+    level: Level
+    message: str
+    issues: list[Issue]
+
+
+class Suggestion(BaseModel):
+    message: str = Field(description="예: 책상을 60cm 옮기면 들어가요")
+    moves: list[Move]
+    after: CheckResult = Field(description="이 안대로 옮겼을 때의 즉시 판정")
+
+
+class SuggestResponse(BaseModel):
+    verdict: Literal["fits", "move_others", "no_fit"] = Field(
+        description="fits=그대로 놓아도 돼요, move_others=다른 가구를 옮기면 들어가요, no_fit=옮겨도 안 들어가요"
+    )
+    message: str
+    before: CheckResult = Field(description="옮기기 전 즉시 판정")
+    suggestions: list[Suggestion] = Field(description="최대 3개. 초록이 되는 안 → 옮기는 가구 수 → 이동 거리 순")
+    timed_out: bool = Field(description="시간 제한으로 찾기를 일찍 멈췄으면 true")
+    coordinate_space: Literal["ios", "unity"]
+    elapsed_ms: float

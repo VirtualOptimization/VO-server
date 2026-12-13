@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import threading
 import time
 from collections import OrderedDict
@@ -19,6 +20,7 @@ from sqlalchemy.orm import Session
 from server.api.v1.endpoints.rooms_edit import _load_json_from_s3_uri, _patch_objects, _unity_layout_uri
 from server.fit.frames import IOS, UNITY, Frames, build_frames
 from server.fit.judge import judge_problem, zones_problem
+from server.fit.suggest import suggest_problem
 from server.services.layout_scoring import room_frame
 from server.services.transform import build_layout_problem, convert_roomplan_to_optimizer_payload
 from server.services.transform.unity_roomplan import (
@@ -93,14 +95,40 @@ async def load_base(db: Session, version: Version, need_unity: bool) -> BaseLayo
 
 def _apply_changes(base: BaseLayouts, ios_objects: list[dict] | None, objects: list[dict] | None) -> dict[str, Any]:
     """앱이 보낸 변경을 적용한 iOS 좌표 배치 (rooms_edit.build_edited_layouts와 같은 변환)."""
+    return _apply_changes_with_app_objects(base, ios_objects, objects)[0]
+
+
+def _apply_changes_with_app_objects(
+    base: BaseLayouts, ios_objects: list[dict] | None, objects: list[dict] | None
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """(iOS 좌표 배치, 요청과 같은 좌표계의 가구 목록)."""
     if objects:
         unity = _patch_objects(copy.deepcopy(base.unity), copy.deepcopy(objects), "Unity", "unity")
-        return normalize_roomplan_for_ios_view(denormalize_roomplan_from_unity(fix_unity_transforms_from_rotation(unity)))
+        app_objects = copy.deepcopy(unity.get("objects", []))
+        layout = normalize_roomplan_for_ios_view(
+            denormalize_roomplan_from_unity(fix_unity_transforms_from_rotation(unity))
+        )
+        return layout, app_objects
     if ios_objects:
-        return normalize_roomplan_for_ios_view(
+        layout = normalize_roomplan_for_ios_view(
             _patch_objects(copy.deepcopy(base.ios), copy.deepcopy(ios_objects), "iOS", "roomplan")
         )
-    return base.ios
+        return layout, layout.get("objects", [])
+    return base.ios, base.ios.get("objects", [])
+
+
+def _problem(base: BaseLayouts, layout: dict[str, Any], focus_identifier: str | None) -> dict[str, Any]:
+    problem = build_layout_problem(convert_roomplan_to_optimizer_payload(layout, frame_src=base.frame))
+    known = {str(item["id"]) for item in problem["movable_items"]}
+    if focus_identifier is not None and focus_identifier not in known:
+        raise HTTPException(status_code=400, detail=f"focus_identifier={focus_identifier} 가구가 배치에 없어요.")
+    return problem
+
+
+def _to_space(result: dict[str, Any], frames: Frames, space: str) -> dict[str, Any]:
+    for issue in result["issues"]:
+        issue["region"] = frames.convert(issue["region"], space)
+    return result
 
 
 def check_layout(
@@ -112,14 +140,8 @@ def check_layout(
     started = time.perf_counter()
     space = UNITY if objects else IOS
     layout = _apply_changes(base, ios_objects, objects)
-    problem = build_layout_problem(convert_roomplan_to_optimizer_payload(layout, frame_src=base.frame))
-    known = {str(item["id"]) for item in problem["movable_items"]}
-    if focus_identifier is not None and focus_identifier not in known:
-        raise HTTPException(status_code=400, detail=f"focus_identifier={focus_identifier} 가구가 배치에 없어요.")
-
-    result = judge_problem(problem, focus_identifier)
-    for issue in result["issues"]:
-        issue["region"] = base.frames.convert(issue["region"], space)
+    problem = _problem(base, layout, focus_identifier)
+    result = _to_space(judge_problem(problem, focus_identifier), base.frames, space)
     elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
     result["coordinate_space"] = space
     result["elapsed_ms"] = elapsed_ms
@@ -148,5 +170,48 @@ def zones_layout(base: BaseLayouts, space: str) -> dict[str, Any]:
     logger.info(
         "fit.zones items=%d doors=%d issues=%d elapsed_ms=%.1f",
         len(result["items"]), len(result["doors"]), len(result["issues"]), elapsed_ms,
+    )
+    return result
+
+
+def _offset_in(frames: Frames, offset: list[float], space: str) -> tuple[float, float]:
+    """A floor offset in room coordinates → the same offset in the app's frame."""
+    if space == UNITY:
+        return offset[0], offset[1]
+    c, s = math.cos(frames.theta), math.sin(frames.theta)
+    return offset[0] * c - offset[1] * s, offset[0] * s + offset[1] * c
+
+
+def suggest_layout(
+    base: BaseLayouts,
+    ios_objects: list[dict] | None,
+    objects: list[dict] | None,
+    focus_identifier: str,
+) -> dict[str, Any]:
+    """새 가구가 들어가도록 다른 가구를 가장 적게 옮기는 안. 배치는 저장하지 않는다."""
+    started = time.perf_counter()
+    space = UNITY if objects else IOS
+    layout, app_objects = _apply_changes_with_app_objects(base, ios_objects, objects)
+    problem = _problem(base, layout, focus_identifier)
+    result = suggest_problem(problem, focus_identifier)
+
+    by_id = {str(o.get("identifier")): o for o in app_objects}
+    for suggestion in result["suggestions"]:
+        _to_space(suggestion["after"], base.frames, space)
+        for move in suggestion["moves"]:
+            source = by_id[move["identifier"]]
+            dx, dz = _offset_in(base.frames, move.pop("offset"), space)
+            move.pop("index")
+            center = [float(v) for v in source["center"]]
+            move["center"] = [round(center[0] + dx, 4), round(center[1], 4), round(center[2] + dz, 4)]
+            move["rotation"] = source.get("rotation")
+            move["offset"] = [round(dx, 3), round(dz, 3)]
+    result["before"] = _to_space(result["before"], base.frames, space)
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+    result["coordinate_space"] = space
+    result["elapsed_ms"] = elapsed_ms
+    logger.info(
+        "fit.suggest verdict=%s suggestions=%d focus=%s timed_out=%s elapsed_ms=%.1f",
+        result["verdict"], len(result["suggestions"]), focus_identifier, result["timed_out"], elapsed_ms,
     )
     return result

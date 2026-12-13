@@ -10,8 +10,8 @@ from pydantic import BaseModel
 
 from server.api.v1.deps import get_current_user
 from server.fit import criteria
-from server.fit.schemas import CheckRequest, CheckResponse, Rule, ZonesResponse
-from server.fit.service import check_layout, load_base, owned_version, zones_layout
+from server.fit.schemas import CheckRequest, CheckResponse, Rule, SuggestRequest, SuggestResponse, ZonesResponse
+from server.fit.service import check_layout, load_base, owned_version, suggest_layout, zones_layout
 from shared.db import SessionLocal
 from shared.models.user import User
 
@@ -54,6 +54,23 @@ async def check(room_id: int, payload: CheckRequest, user: User = Depends(get_cu
         db.close()
     return await asyncio.to_thread(
         check_layout, base, payload.ios_objects, payload.objects, payload.focus_identifier
+    )
+
+
+@router.post("/rooms/{room_id}/suggest", response_model=SuggestResponse, summary="최소 이동 제안")
+async def suggest(room_id: int, payload: SuggestRequest, user: User = Depends(get_current_user)):
+    """새 가구 자리는 그대로 두고, 다른 가구를 가장 적게 옮겨 들어가게 하는 안을 찾는다.
+
+    본문은 즉시 판정과 같고 focus_identifier(새 가구)가 꼭 있어야 한다. 배치는 저장하지 않는다.
+    """
+    db = SessionLocal()
+    try:
+        version = owned_version(db, user.id, room_id, payload.version_id)
+        base = await load_base(db, version, need_unity=bool(payload.objects))
+    finally:
+        db.close()
+    return await asyncio.to_thread(
+        suggest_layout, base, payload.ios_objects, payload.objects, payload.focus_identifier
     )
 
 
