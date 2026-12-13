@@ -39,7 +39,7 @@ def test_suggest_needs_the_new_piece(api):
 def test_free_spot_fits_without_moves(api):
     client, _ = api
     body = client.post(SUGGEST, json=_body(1.0, 2.0), headers=_auth()).json()
-    assert body["verdict"] == "fits" and body["suggestions"] == []
+    assert body["verdict"] == "fits" and body["suggestions"] == [] and body["places"] == []
     assert body["before"]["level"] == C.OK
 
 
@@ -125,3 +125,38 @@ def test_boxed_in_neighbour_is_no_fit():
     result = suggest_problem(_with_new_shelf(1.15, 1.95, 2.45, 2.85), "new-1")
     assert result["before"]["level"] == C.FAIL
     assert result["verdict"] == "no_fit" and result["suggestions"] == []
+
+
+@pytest.mark.parametrize("space", ["ios", "unity"])
+def test_door_spot_offers_other_places_that_pass_the_check(api, space):
+    client, _ = api
+    body = client.post(SUGGEST, json=_body(0.4, 3.0, space), headers=_auth()).json()
+    assert body["verdict"] == "no_fit" and body["message"] == "여기는 안 되지만 다른 자리에는 들어가요"
+    places = body["places"]
+    assert 1 <= len(places) <= 3
+    assert [p["distance_m"] for p in places] == sorted(p["distance_m"] for p in places)
+    assert any(p["turn_deg"] for p in places)  # 돌려 놓는 자리도 찾는다
+    key = "objects" if space == "unity" else "ios_objects"
+    for place in places:
+        assert place["after"]["level"] == C.OK
+        # 받은 center·rotation을 그대로 즉시 판정에 보내면 초록이 나온다.
+        box = _new_box(0.0, 0.0, space)
+        box["center"], box["rotation"] = place["center"], place["rotation"]
+        check = client.post(
+            "/fit/rooms/1/check", json={"version_id": 10, key: [box], "focus_identifier": "new-1"}, headers=_auth()
+        ).json()
+        assert check["level"] == C.OK, (place, check)
+
+
+def test_real_scan_room_places_hold_when_applied():
+    room = _with_new_shelf(2.9, 3.3, 1.0, 1.8)
+    result = suggest_problem(copy.deepcopy(room), "new-1")
+    assert result["places"]
+    for place in result["places"]:
+        moved = copy.deepcopy(room)
+        shelf = next(f for f in moved["movable_items"] if f["id"] == "new-1")
+        shelf["pos"][0] += place["offset"][0]
+        shelf["pos"][1] += place["offset"][1]
+        shelf["rotation_y_deg"] += place["turn_deg"]
+        again = judge_problem(moved, "new-1")
+        assert again["level"] == C.OK

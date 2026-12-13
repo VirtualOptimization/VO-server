@@ -7,6 +7,10 @@
 - 순서: 새 가구가 초록이 되는 안 → 옮기는 가구 수가 적은 안 → 이동 거리가 짧은 안.
 
 한 가구만 옮겨서 초록이 안 되면 두 가구를 옮겨 본다. 전체 계산은 시간 제한 안에서 멈춘다.
+
+다른 자리(places)는 반대로 기존 가구를 모두 두고 새 가구만 옮겨 본다.
+방 바닥을 10cm 격자로 나눠 네 방향(90° 단위)으로 놓아 보고, 초록인 자리를
+처음 놓으려던 자리에서 가까운 순으로, 서로 50cm 넘게 떨어진 것만 고른다.
 """
 from __future__ import annotations
 
@@ -19,12 +23,15 @@ from typing import Any
 import numpy as np
 
 from server.fit import criteria as C
-from server.fit.judge import _doors, _judge, _scene, _scene_at, _Scene
+from server.fit.judge import _doors, _judge, _required_strip, _scene, _scene_at, _Scene, _use_space
 from workers.optimizer.layout import CanonicalLayoutOptimizer
-from workers.optimizer.scoring import PROBE_STEP_M, _footprints, _protrusion
+from workers.optimizer.scoring import PROBE_STEP_M, USE_CLEARANCE, _footprints, _protrusion
 
 MAX_SHIFT_M = 2.0
 MAX_SUGGESTIONS = 3
+MAX_PLACES = 3
+PLACE_GRID_M = 0.10
+PLACE_SPACING_M = 0.5
 DEADLINE_S = 8.0
 _PAIR_SEEDS = 4  # 두 가구를 옮길 때 첫 가구 후보 수
 
@@ -195,6 +202,79 @@ def _moves(search: _Search, plan: _Plan) -> list[dict[str, Any]]:
     return moves
 
 
+def _use_strips(search: _Search) -> list[np.ndarray]:
+    """Every floor strip another piece might need to be used (both sides it could use).
+
+    The other pieces stay put while looking for places, so these are fixed. A spot that
+    touches none of them cannot take another piece's use space.
+    """
+    scene, optimizer = search.scene, search.optimizer
+    strips = []
+    for k, item in enumerate(scene.items):
+        rule = USE_CLEARANCE.get(scene.roles[k])
+        if k == search.focus or rule is None or optimizer._is_wall_mounted(k):
+            continue
+        side, needed, _ = rule
+        front = optimizer._world_front(item, float(scene.coords[k, 3]))
+        lateral = np.array([-front[1], front[0]])
+        for d in ([front, -front] if side == "front" else [lateral, -lateral]):
+            strips.append(np.asarray(_required_strip(scene.coords[k, :2], scene.footprints[k], d, needed)))
+    return strips
+
+
+def _places(search: _Search) -> list[dict[str, Any]]:
+    """Other spots where the new piece fits as it is, nearest to where the user put it first.
+
+    Each spot passes three filters before the full judge: the piece stays clear of walls,
+    doors and other pieces; it stays out of other pieces' use space; its own use space is free.
+    """
+    optimizer, f, start = search.optimizer, search.focus, search.scene.coords
+    strips = _use_strips(search)
+    candidates = []
+    for quarter in range(4):
+        theta = float(start[f, 3]) + quarter * math.pi / 2
+        for x in np.arange(PLACE_GRID_M / 2, optimizer.room_width, PLACE_GRID_M):
+            for y in np.arange(PLACE_GRID_M / 2, optimizer.room_depth, PLACE_GRID_M):
+                distance = math.hypot(x - start[f, 0], y - start[f, 1])
+                if distance > PLACE_SPACING_M:
+                    candidates.append((distance, quarter, float(x), float(y), theta))
+    candidates.sort()
+
+    places: list[dict[str, Any]] = []
+    for distance, quarter, x, y, theta in candidates:
+        if len(places) >= MAX_PLACES or search.expired():
+            break
+        if any(math.hypot(x - p["coords"][f, 0], y - p["coords"][f, 1]) <= PLACE_SPACING_M for p in places):
+            continue
+        coords = start.copy()
+        coords[f, 0], coords[f, 1], coords[f, 3] = x, y, theta
+        if not search._fits_alone(coords, [f]):
+            continue
+        corners = optimizer._obb_corners(x, y, float(search.scene.items[f]["extent"][0]),
+                                         float(search.scene.items[f]["extent"][1]), theta)
+        if any(CanonicalLayoutOptimizer._sat_penetration(strip, corners) > C.TOLERANCE_M for strip in strips):
+            continue
+        scene = _scene_at(optimizer, coords)
+        own = _use_space(scene, f)
+        if own is not None and own.level != C.OK:
+            continue
+        after = _judge(scene, search.focus_id)
+        if after["level"] != C.OK or not _no_new_problems(after, search.baseline):
+            continue
+        places.append({
+            "coords": coords,
+            "offset": [x - float(start[f, 0]), y - float(start[f, 1])],
+            "distance_m": round(distance, 2),
+            "turn_deg": quarter * 90,
+            "after": after,
+        })
+    for place in places:
+        turn = f", {place['turn_deg']}° 돌려" if place["turn_deg"] else ""
+        place["message"] = f"{round(place['distance_m'] * 100)}cm 옮겨{turn} 놓으면 들어가요"
+        del place["coords"]
+    return places
+
+
 def suggest_problem(problem: dict[str, Any], focus_id: str, deadline_s: float = DEADLINE_S) -> dict[str, Any]:
     """Find the smallest moves of other pieces that make the new piece `focus_id` fit.
 
@@ -203,8 +283,12 @@ def suggest_problem(problem: dict[str, Any], focus_id: str, deadline_s: float = 
     search = _Search(problem, focus_id, time.perf_counter() + deadline_s)
     before = search.before
     if before["level"] == C.OK:
-        return {"verdict": FITS, "message": before["message"], "before": before, "suggestions": [], "timed_out": False}
+        return {
+            "verdict": FITS, "message": before["message"], "before": before,
+            "suggestions": [], "places": [], "timed_out": False,
+        }
 
+    places = _places(search)
     start = search.scene.coords
     movers = search.movers()
     singles: dict[int, list[_Plan]] = {j: search.slide(start, j, (), 0.0) for j in movers}
@@ -224,12 +308,17 @@ def suggest_problem(problem: dict[str, Any], focus_id: str, deadline_s: float = 
         verdict, message = MOVE_OTHERS, suggestions[0]["message"]
     elif before["level"] == C.CAUTION:
         verdict, message = FITS, before["message"]
+    elif places:
+        verdict, message = NO_FIT, "여기는 안 되지만 다른 자리에는 들어가요"
+    elif search.expired():
+        verdict, message = NO_FIT, "시간 안에 들어갈 자리를 찾지 못했어요"
     else:
-        verdict, message = NO_FIT, "다른 가구를 옮겨도 자리가 나지 않아요"
+        verdict, message = NO_FIT, "다른 가구를 그대로 두고 들어갈 자리를 찾지 못했어요"
     return {
         "verdict": verdict,
         "message": message,
         "before": before,
         "suggestions": suggestions,
+        "places": places,
         "timed_out": search.expired(),
     }

@@ -104,13 +104,24 @@ class Suggestion(BaseModel):
     after: CheckResult = Field(description="이 안대로 옮겼을 때의 즉시 판정")
 
 
+class Place(BaseModel):
+    message: str = Field(description="예: 80cm 옮겨 놓으면 들어가요")
+    center: list[float] = Field(description="새 가구를 둘 중심 [x, y, z] (요청과 같은 좌표계)")
+    rotation: list[float] = Field(description="새 가구 회전 [0, yaw, 0] (라디안)")
+    offset: list[float] = Field(description="처음 놓으려던 자리에서 옮기는 양 [x, z] (m)")
+    distance_m: float
+    turn_deg: int = Field(description="처음 방향에서 돌린 각도 (0, 90, 180, 270)")
+    after: CheckResult = Field(description="이 자리에 놓았을 때의 즉시 판정 (항상 ok)")
+
+
 class SuggestResponse(BaseModel):
     verdict: Literal["fits", "move_others", "no_fit"] = Field(
-        description="fits=그대로 놓아도 돼요, move_others=다른 가구를 옮기면 들어가요, no_fit=옮겨도 안 들어가요"
+        description="fits=그대로 놓아도 돼요, move_others=다른 가구를 옮기면 들어가요, no_fit=다른 가구를 옮겨도 여기는 안 돼요 (places에 다른 자리가 있을 수 있음)"
     )
     message: str
     before: CheckResult = Field(description="옮기기 전 즉시 판정")
-    suggestions: list[Suggestion] = Field(description="최대 3개. 초록이 되는 안 → 옮기는 가구 수 → 이동 거리 순")
+    suggestions: list[Suggestion] = Field(description="여기 두려면: 다른 가구를 옮기는 안 최대 3개. 초록이 되는 안 → 옮기는 가구 수 → 이동 거리 순")
+    places: list[Place] = Field(description="아니면: 다른 가구는 그대로 두고 새 가구가 그대로 들어가는 자리 최대 3개. 가까운 순")
     timed_out: bool = Field(description="시간 제한으로 찾기를 일찍 멈췄으면 true")
     coordinate_space: Literal["ios", "unity"]
     elapsed_ms: float

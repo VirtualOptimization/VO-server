@@ -17,7 +17,13 @@ from typing import Any
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from server.api.v1.endpoints.rooms_edit import _load_json_from_s3_uri, _patch_objects, _unity_layout_uri
+from server.api.v1.endpoints.rooms_edit import (
+    _load_json_from_s3_uri,
+    _patch_objects,
+    _roomplan_rotation_from_transform,
+    _unity_layout_uri,
+    _unity_rotation_from_transform,
+)
 from server.fit.frames import IOS, UNITY, Frames, build_frames
 from server.fit.judge import judge_problem, zones_problem
 from server.fit.suggest import suggest_problem
@@ -182,6 +188,31 @@ def _offset_in(frames: Frames, offset: list[float], space: str) -> tuple[float, 
     return offset[0] * c - offset[1] * s, offset[0] * s + offset[1] * c
 
 
+def _app_yaw(source: dict[str, Any], space: str) -> float:
+    rotation = source.get("rotation")
+    if isinstance(rotation, list) and rotation:
+        return float(rotation[1] if len(rotation) >= 3 else rotation[0])
+    transform = source.get("transform")
+    if transform:
+        rotate = _unity_rotation_from_transform if space == UNITY else _roomplan_rotation_from_transform
+        return rotate(transform)[1]
+    return 0.0
+
+
+def _place_in(frames: Frames, source: dict[str, Any], offset: list[float], turn_deg: int, space: str) -> dict[str, Any]:
+    """New center and rotation in the app's frame. A turn in room coordinates is the same turn
+    in iOS yaw and the opposite turn in Unity yaw (Unity's z axis is flipped)."""
+    dx, dz = _offset_in(frames, offset, space)
+    center = [float(v) for v in source["center"]]
+    turn = math.radians(turn_deg) * (-1.0 if space == UNITY else 1.0)
+    yaw = math.atan2(math.sin(_app_yaw(source, space) + turn), math.cos(_app_yaw(source, space) + turn))
+    return {
+        "center": [round(center[0] + dx, 4), round(center[1], 4), round(center[2] + dz, 4)],
+        "rotation": [0.0, round(yaw, 6), 0.0],
+        "offset": [round(dx, 3), round(dz, 3)],
+    }
+
+
 def suggest_layout(
     base: BaseLayouts,
     ios_objects: list[dict] | None,
@@ -206,12 +237,17 @@ def suggest_layout(
             move["center"] = [round(center[0] + dx, 4), round(center[1], 4), round(center[2] + dz, 4)]
             move["rotation"] = source.get("rotation")
             move["offset"] = [round(dx, 3), round(dz, 3)]
+    focus_source = by_id[focus_identifier]
+    for place in result["places"]:
+        _to_space(place["after"], base.frames, space)
+        place.update(_place_in(base.frames, focus_source, place["offset"], place["turn_deg"], space))
     result["before"] = _to_space(result["before"], base.frames, space)
     elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
     result["coordinate_space"] = space
     result["elapsed_ms"] = elapsed_ms
     logger.info(
-        "fit.suggest verdict=%s suggestions=%d focus=%s timed_out=%s elapsed_ms=%.1f",
-        result["verdict"], len(result["suggestions"]), focus_identifier, result["timed_out"], elapsed_ms,
+        "fit.suggest verdict=%s suggestions=%d places=%d focus=%s timed_out=%s elapsed_ms=%.1f",
+        result["verdict"], len(result["suggestions"]), len(result["places"]), focus_identifier,
+        result["timed_out"], elapsed_ms,
     )
     return result
