@@ -8,6 +8,10 @@
 - 여닫이문: 사람 공간과 문짝 폭 중 큰 값 (같은 바닥을 쓰므로 더하지 않는다)
 - 서랍 길이를 모르면: 열린 서랍이 이미 포함된 원전의 전체 구간을 대표값으로 쓴다 (더하지 않는다)
 
+어느 쪽을 보나
+- 서랍·문·앉는 자리가 한쪽에만 있는 가구: 앞면만. 뒤가 넓어도 쓸 수 없다.
+- 식탁은 앞이 따로 없어 앞뒤 중 나은 쪽, 침대는 양옆 중 나은 쪽.
+
 수치는 모두 원전에서 확인한 값이며, 여기서 임의로 만들지 않는다.
 """
 from __future__ import annotations
@@ -65,7 +69,7 @@ class Action:
     id: str
     kind: str
     title: str
-    side: str                       # "front" 또는 "long_side"
+    side: str                       # "front"(앞면만), "front_or_back"(앞뒤 중 나은 쪽), "long_side"(양옆 중 나은 쪽)
     label: str
     body: float                     # 사람이 쓰는 깊이
     source: str
@@ -84,7 +88,7 @@ ACTIONS: tuple[Action, ...] = (
            f"{_HD} PDF 155쪽 G, 157쪽 N·O ({_BORROWED})", "침대 밑 서랍을 열고 물건을 꺼내기 좁아요",
            opening="drawer", blocked="침대 밑 서랍이 끝까지 안 열려요", adds_drawer=True, whole=1.1684),
     Action("desk_sit", "desk", "의자에 앉기", "front", "책상 앞", 0.75, _LH, "책상에 앉기 좁아요"),
-    Action("table_sit", "table", "의자를 빼고 앉기", "front", "식탁 앞", 0.9144,
+    Action("table_sit", "table", "의자를 빼고 앉기", "front_or_back", "식탁 앞", 0.9144,
            f"{_HD} PDF 150쪽", "의자를 빼고 앉기 좁아요"),
     Action("wardrobe_hinged", "wardrobe", "문 열고 옷 꺼내기", "front", "옷장 앞", 0.9, _LH,
            "옷장 문을 열고 옷을 꺼내기 좁아요",
