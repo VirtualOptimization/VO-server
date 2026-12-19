@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from server.fit.furniture_rules import ACTIONS, Action, Need
 from workers.optimizer.scoring import PLACEMENT_FEEDBACK_TOLERANCE_M, USE_CLEARANCE
 
 # 결과 단계: 빨강(안 돼요) / 노랑(불편해요) / 초록(괜찮아요)
@@ -27,6 +28,7 @@ class Criterion:
     title: str
     source: str
     value_m: float | None = None
+    estimated: bool = False   # 제품 치수를 몰라 대표값으로 계산한 기준
 
 
 COLLISION = Criterion("collision", "가구끼리 겹치지 않아야 해요", "물리적 점유 영역 (허용 오차 3cm)", TOLERANCE_M)
@@ -51,6 +53,16 @@ for _role, (_side, _needed, _label) in USE_CLEARANCE.items():
         _blocked,
     )
 
+
+def action_criterion(action: Action, need: Need | None = None) -> Criterion:
+    """가구 종류별 기준. need를 주면 제품 치수를 넣어 계산한 깊이로 만든다."""
+    depth = need.depth if need is not None else (action.whole or action.body)
+    return Criterion(
+        f"use_space.{action.id}", f"{action.label} {round(depth * 100)}cm 이상", action.source,
+        round(depth, 3), need.estimated if need is not None else action.whole is not None,
+    )
+
+
 # 겹침 문장에 쓰는 가구 이름 (canonical type 기준)
 TYPE_NAMES = {
     "bed": "침대",
@@ -68,7 +80,11 @@ OK_MESSAGE = "여기 괜찮아요"
 
 
 def all_criteria() -> list[Criterion]:
-    return [COLLISION, OUT_OF_ROOM, DOOR_SWING, *(c for c, _, _ in USE_SPACE.values())]
+    return [
+        COLLISION, OUT_OF_ROOM, DOOR_SWING,
+        *(c for c, _, _ in USE_SPACE.values()),
+        *(action_criterion(a) for a in ACTIONS),
+    ]
 
 
 def josa(word: str, pair: str) -> str:

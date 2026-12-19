@@ -24,6 +24,7 @@ from server.api.v1.endpoints.rooms_edit import (
     _unity_layout_uri,
     _unity_rotation_from_transform,
 )
+from server.fit.furniture_rules import missing_inputs
 from server.fit.frames import IOS, UNITY, Frames, build_frames
 from server.fit.judge import judge_problem, zones_problem
 from server.fit.suggest import suggest_problem
@@ -123,8 +124,17 @@ def _apply_changes_with_app_objects(
     return base.ios, base.ios.get("objects", [])
 
 
-def _problem(base: BaseLayouts, layout: dict[str, Any], focus_identifier: str | None) -> dict[str, Any]:
+def _usages(layout: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {str(o.get("identifier")): o["usage"] for o in layout.get("objects", []) if o.get("usage")}
+
+
+def _problem(base: BaseLayouts, layout: dict[str, Any], focus_identifier: str | None = None) -> dict[str, Any]:
     problem = build_layout_problem(convert_roomplan_to_optimizer_payload(layout, frame_src=base.frame))
+    # 가구 종류와 제품 치수는 판정에만 쓰고, 최적화 입력에는 넣지 않는다.
+    usages = _usages(layout)
+    for item in problem["movable_items"]:
+        if str(item["id"]) in usages:
+            item["usage"] = usages[str(item["id"])]
     known = {str(item["id"]) for item in problem["movable_items"]}
     if focus_identifier is not None and focus_identifier not in known:
         raise HTTPException(status_code=400, detail=f"focus_identifier={focus_identifier} 가구가 배치에 없어요.")
@@ -148,6 +158,12 @@ def check_layout(
     layout = _apply_changes(base, ios_objects, objects)
     problem = _problem(base, layout, focus_identifier)
     result = _to_space(judge_problem(problem, focus_identifier), base.frames, space)
+    result["missing"] = [
+        {"identifier": identifier, "field": field, "message": message}
+        for identifier, usage in _usages(layout).items()
+        if focus_identifier in (None, identifier)
+        for field, message in missing_inputs(usage)
+    ]
     elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
     result["coordinate_space"] = space
     result["elapsed_ms"] = elapsed_ms
@@ -161,8 +177,7 @@ def check_layout(
 def zones_layout(base: BaseLayouts, space: str) -> dict[str, Any]:
     """저장된 배치에서 VR이 바닥에 그릴 영역: 가구별 사용 공간, 문 열리는 영역, 문제 영역."""
     started = time.perf_counter()
-    problem = build_layout_problem(convert_roomplan_to_optimizer_payload(base.ios, frame_src=base.frame))
-    result = zones_problem(problem)
+    result = zones_problem(_problem(base, base.ios))
     for item in result["items"]:
         item["use_zone"] = base.frames.convert(item["use_zone"], space)
     for door in result["doors"]:

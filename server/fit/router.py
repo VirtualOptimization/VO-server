@@ -37,7 +37,7 @@ def me(user: User = Depends(get_current_user)):
 @router.get("/criteria", response_model=list[Rule], summary="판정 기준 목록")
 def list_criteria():
     """판정에 쓰는 기준값과 출처."""
-    return [Rule(code=c.code, title=c.title, source=c.source, value_m=c.value_m) for c in criteria.all_criteria()]
+    return [Rule(code=c.code, title=c.title, source=c.source, value_m=c.value_m, estimated=c.estimated) for c in criteria.all_criteria()]
 
 
 @router.post("/rooms/{room_id}/check", response_model=CheckResponse, summary="즉시 판정")

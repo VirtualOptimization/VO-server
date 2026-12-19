@@ -23,9 +23,9 @@ from typing import Any
 import numpy as np
 
 from server.fit import criteria as C
-from server.fit.judge import _doors, _judge, _required_strip, _scene, _scene_at, _Scene, _use_space
+from server.fit.judge import _doors, _judge, _required_strip, _scene, _scene_at, _Scene, _use_space, use_rule
 from workers.optimizer.layout import CanonicalLayoutOptimizer
-from workers.optimizer.scoring import PROBE_STEP_M, USE_CLEARANCE, _footprints, _protrusion
+from workers.optimizer.scoring import PROBE_STEP_M, _footprints, _protrusion
 
 MAX_SHIFT_M = 2.0
 MAX_SUGGESTIONS = 3
@@ -211,14 +211,13 @@ def _use_strips(search: _Search) -> list[np.ndarray]:
     scene, optimizer = search.scene, search.optimizer
     strips = []
     for k, item in enumerate(scene.items):
-        rule = USE_CLEARANCE.get(scene.roles[k])
-        if k == search.focus or rule is None or optimizer._is_wall_mounted(k):
+        rule = use_rule(scene, k)
+        if k == search.focus or rule is None:
             continue
-        side, needed, _ = rule
         front = optimizer._world_front(item, float(scene.coords[k, 3]))
         lateral = np.array([-front[1], front[0]])
-        for d in ([front, -front] if side == "front" else [lateral, -lateral]):
-            strips.append(np.asarray(_required_strip(scene.coords[k, :2], scene.footprints[k], d, needed)))
+        for d in ([front, -front] if rule.side == "front" else [lateral, -lateral]):
+            strips.append(np.asarray(_required_strip(scene.coords[k, :2], scene.footprints[k], d, rule.needed)))
     return strips
 
 

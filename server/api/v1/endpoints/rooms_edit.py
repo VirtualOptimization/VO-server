@@ -23,6 +23,7 @@ from server.schemas.room_view import (
     UserEditedVersionRenameRequest,
     UserEditedVersionRenameResponse,
 )
+from server.fit.furniture_rules import parse_usage
 from server.services.display_colors import ensure_display_colors
 from server.services.transform.unity_roomplan import (
     denormalize_roomplan_from_unity,
@@ -345,6 +346,19 @@ def _display_name(value, label: str) -> str:
     return name
 
 
+def _set_usage(target: dict, update: dict, label: str) -> None:
+    """가구 종류와 제품 치수. null을 보내면 지운다."""
+    if "usage" not in update:
+        return
+    if update["usage"] is None:
+        target.pop("usage", None)
+        return
+    try:
+        target["usage"] = parse_usage(update["usage"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"{label} {exc}") from exc
+
+
 def _number_triple(value, field: str, label: str, *, positive: bool = False) -> list[float]:
     if (
         not isinstance(value, list)
@@ -377,6 +391,7 @@ def _new_object(update: dict, label: str, coordinate_space: str) -> dict:
     color = update.get("color_hex")
     if isinstance(color, str) and _HEX_COLOR.fullmatch(color):
         item["display_color_hex"] = color.upper()
+    _set_usage(item, update, label)
 
     _apply_yaw_to_transform(item, yaw, coordinate_space)
     item["transform"][3][0:3] = item["center"]
@@ -428,6 +443,7 @@ def _patch_objects(base_layout: dict, updates: list[dict], label: str, coordinat
         _apply_pose_update(target, update, coordinate_space)
         if "display_name" in update:
             target["display_name"] = _display_name(update["display_name"], label)
+        _set_usage(target, update, label)
 
     return base_layout
 
