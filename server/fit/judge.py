@@ -314,7 +314,7 @@ def _scene_at(optimizer: CanonicalLayoutOptimizer, coords: np.ndarray) -> _Scene
 class _UseRule:
     """The space a piece needs: by its role, or by the kind and sizes the app sent."""
 
-    side: str
+    side: str                # furniture_rules.Action.side와 같은 값
     needed: float
     label: str
     criterion: C.Criterion
@@ -344,12 +344,25 @@ def use_rule(scene: _Scene, i: int) -> _UseRule | None:
         return None
     side, needed, label = rule
     criterion, tight, blocked = C.USE_SPACE[scene.roles[i]]
+    # 종류를 모르는 가구는 상자 모양이라 앞뒤가 바뀌어 보일 수 있어, 채점과 같이 앞뒤 중 나은 쪽을 본다.
+    side = "front_or_back" if side == "front" else side
     return _UseRule(side, needed, label, criterion, tight, blocked)
+
+
+def use_directions(scene: _Scene, i: int, rule: _UseRule) -> list[np.ndarray]:
+    """Directions the piece may be used from. One with enough space is enough."""
+    front = scene.optimizer._world_front(scene.items[i], float(scene.coords[i, 3]))
+    if rule.side == "front":
+        return [front]
+    if rule.side == "front_or_back":
+        return [front, -front]
+    lateral = np.array([-front[1], front[0]])
+    return [lateral, -lateral]
 
 
 @dataclass
 class _UseSpace:
-    """How much of the space piece `index` needs to be used is free, on its better side."""
+    """How much of the space piece `index` needs to be used is free, on the best side it can be used from."""
 
     index: int
     rule: _UseRule
@@ -386,14 +399,9 @@ def _use_space(scene: _Scene, i: int) -> _UseSpace | None:
     rule = use_rule(scene, i)
     if rule is None:
         return None
-    side, needed = rule.side, rule.needed
-    item = scene.items[i]
-    front = scene.optimizer._world_front(item, float(scene.coords[i, 3]))
-    lateral = np.array([-front[1], front[0]])
-    # 앞을 쓰는 가구도 상자 모양이라 앞뒤가 바뀌어 보일 수 있어, 채점과 같이 더 나은 쪽을 본다.
-    directions = [front, -front] if side == "front" else [lateral, -lateral]
+    needed = rule.needed
     best = None
-    for d in directions:
+    for d in use_directions(scene, i, rule):
         depths, width, blockers = _face_profile(
             scene.optimizer, i, scene.coords, scene.footprints, d, needed, scene.related, rule.exact
         )

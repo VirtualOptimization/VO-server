@@ -11,6 +11,7 @@
 다른 자리(places)는 반대로 기존 가구를 모두 두고 새 가구만 옮겨 본다.
 방 바닥을 10cm 격자로 나눠 네 방향(90° 단위)으로 놓아 보고, 초록인 자리를
 처음 놓으려던 자리에서 가까운 순으로, 서로 50cm 넘게 떨어진 것만 고른다.
+앞면만 쓰는 가구는 그 자리에서 돌려 놓는 안을 먼저 본다 (서랍이 벽을 보는 경우).
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ from typing import Any
 import numpy as np
 
 from server.fit import criteria as C
-from server.fit.judge import _doors, _judge, _required_strip, _scene, _scene_at, _Scene, _use_space, use_rule
+from server.fit.judge import _doors, _judge, _required_strip, _scene, _scene_at, _Scene, _use_space, use_directions, use_rule
 from workers.optimizer.layout import CanonicalLayoutOptimizer
 from workers.optimizer.scoring import PROBE_STEP_M, _footprints, _protrusion
 
@@ -203,20 +204,18 @@ def _moves(search: _Search, plan: _Plan) -> list[dict[str, Any]]:
 
 
 def _use_strips(search: _Search) -> list[np.ndarray]:
-    """Every floor strip another piece might need to be used (both sides it could use).
+    """Every floor strip another piece might need to be used (all sides it could use).
 
     The other pieces stay put while looking for places, so these are fixed. A spot that
     touches none of them cannot take another piece's use space.
     """
-    scene, optimizer = search.scene, search.optimizer
+    scene = search.scene
     strips = []
-    for k, item in enumerate(scene.items):
+    for k in range(len(scene.items)):
         rule = use_rule(scene, k)
         if k == search.focus or rule is None:
             continue
-        front = optimizer._world_front(item, float(scene.coords[k, 3]))
-        lateral = np.array([-front[1], front[0]])
-        for d in ([front, -front] if rule.side == "front" else [lateral, -lateral]):
+        for d in use_directions(scene, k, rule):
             strips.append(np.asarray(_required_strip(scene.coords[k, :2], scene.footprints[k], d, rule.needed)))
     return strips
 
@@ -238,6 +237,10 @@ def _places(search: _Search) -> list[dict[str, Any]]:
                 if distance > PLACE_SPACING_M:
                     candidates.append((distance, quarter, float(x), float(y), theta))
     candidates.sort()
+    rule = use_rule(search.scene, f)
+    if rule is not None and rule.side == "front":
+        here = (float(start[f, 0]), float(start[f, 1]))
+        candidates[:0] = [(0.0, q, *here, float(start[f, 3]) + q * math.pi / 2) for q in (2, 1, 3)]
 
     places: list[dict[str, Any]] = []
     for distance, quarter, x, y, theta in candidates:
@@ -268,8 +271,9 @@ def _places(search: _Search) -> list[dict[str, Any]]:
             "after": after,
         })
     for place in places:
-        turn = f", {place['turn_deg']}° 돌려" if place["turn_deg"] else ""
-        place["message"] = f"{round(place['distance_m'] * 100)}cm 옮겨{turn} 놓으면 들어가요"
+        steps = [f"{round(place['distance_m'] * 100)}cm 옮겨"] if place["distance_m"] else []
+        steps += [f"{place['turn_deg']}° 돌려"] if place["turn_deg"] else []
+        place["message"] = f"{', '.join(steps)} 놓으면 들어가요"
         del place["coords"]
     return places
 
@@ -307,6 +311,8 @@ def suggest_problem(problem: dict[str, Any], focus_id: str, deadline_s: float = 
         verdict, message = MOVE_OTHERS, suggestions[0]["message"]
     elif before["level"] == C.CAUTION:
         verdict, message = FITS, before["message"]
+    elif places and not places[0]["distance_m"]:
+        verdict, message = NO_FIT, places[0]["message"]
     elif places:
         verdict, message = NO_FIT, "여기는 안 되지만 다른 자리에는 들어가요"
     elif search.expired():
