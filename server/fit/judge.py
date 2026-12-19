@@ -10,18 +10,21 @@
 - RoomPlan은 L자 책상 하나를 테이블 여러 조각으로 나눠 인식한다. 허용 오차(3cm) 안으로
   맞닿은 테이블 조각은 한 책상으로 보고, 그 책상의 의자는 어느 조각 아래로 들어가도 된다.
 - 사용 공간도 겹침과 같은 허용 오차를 둔다: 옆으로 3cm 안쪽으로 걸친 가구는 막지 않는다.
+앱이 가구 종류(usage)를 보낸 가구는 종류별 기준(furniture_rules.py)으로, 나머지는 역할별 기준으로 본다.
+
 사용 공간은 면을 5cm 폭으로 잘라 조각마다 트인 깊이를 잰다. 일부만 막혀 기준 깊이만큼의
 폭이 트여 있으면 쓸 수는 있으니 주의로 본다.
 """
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
 
 import numpy as np
 
 from server.fit import criteria as C
+from server.fit.furniture_rules import KIND_NAMES, need_for
 from workers.optimizer import lh_principles as lh
 from workers.optimizer.layout import CanonicalLayoutOptimizer
 from workers.optimizer.scoring import (
@@ -84,7 +87,7 @@ def _poly(points) -> Polygon:
 
 
 def _rule(criterion: C.Criterion) -> dict[str, Any]:
-    return {"code": criterion.code, "title": criterion.title, "source": criterion.source, "value_m": criterion.value_m}
+    return asdict(criterion)
 
 
 def _issue(criterion, level, message, detail, items, region) -> dict[str, Any]:
@@ -100,6 +103,8 @@ def _issue(criterion, level, message, detail, items, region) -> dict[str, Any]:
 
 
 def _name(item: dict[str, Any], role: str) -> str:
+    if item.get("usage"):
+        return KIND_NAMES[item["usage"]["kind"]]
     return _ROLE_NAMES.get(role) or C.TYPE_NAMES.get(item.get("type", ""), "가구")
 
 
@@ -209,8 +214,10 @@ def _room_limit(optimizer, points, direction: np.ndarray) -> float:
     return max(0.0, limit)
 
 
-def _face_profile(optimizer, i, coords, footprints, direction, needed, related):
-    """Free depth (5cm steps, up to `needed`) of each 5cm slice of the face toward `direction`.
+def _face_profile(optimizer, i, coords, footprints, direction, needed, related, exact=False):
+    """Free depth (up to `needed`) of each 5cm slice of the face toward `direction`.
+
+    Depths are in 5cm steps like the score, or unrounded with `exact`.
 
     The face is narrowed by the tolerance at both ends, so a neighbour overlapping
     it sideways by scan noise does not block it. Returns (depths, slice width, blockers).
@@ -247,7 +254,7 @@ def _face_profile(optimizer, i, coords, footprints, direction, needed, related):
             if _area(hit) > 1e-6:
                 depth = min(depth, max(0.0, min((np.asarray(q) - near) @ direction for q in hit)))
         # 채점(_free_depth)과 같은 5cm 단위로 잰다.
-        depths.append(math.floor(depth / PROBE_STEP_M + 1e-6) * PROBE_STEP_M)
+        depths.append(depth if exact else math.floor(depth / PROBE_STEP_M + 1e-6) * PROBE_STEP_M)
     return depths, 2.0 * half / count, blockers
 
 
@@ -303,14 +310,49 @@ def _scene_at(optimizer: CanonicalLayoutOptimizer, coords: np.ndarray) -> _Scene
     )
 
 
+@dataclass(frozen=True)
+class _UseRule:
+    """The space a piece needs: by its role, or by the kind and sizes the app sent."""
+
+    side: str
+    needed: float
+    label: str
+    criterion: C.Criterion
+    tight: str               # 좁을 때 문장
+    blocked: str             # 쓸 수 없을 때 문장
+    opens: float = 0.0       # 서랍·문이 실제로 나오는 깊이
+    slack: float = 0.0       # 필요한 깊이에 두는 허용 오차
+    exact: bool = False      # 5cm 단위로 내리지 않고 잰다
+
+
+def use_rule(scene: _Scene, i: int) -> _UseRule | None:
+    if scene.optimizer._is_wall_mounted(i):
+        return None
+    usage = scene.items[i].get("usage")
+    if usage:
+        need = need_for(usage)
+        if need is None:
+            return None
+        action = need.action
+        return _UseRule(
+            side=action.side, needed=need.depth, label=action.label,
+            criterion=C.action_criterion(action, need), tight=action.short, blocked=action.blocked or action.short,
+            opens=need.opens or 0.0, slack=C.TOLERANCE_M, exact=True,
+        )
+    rule = USE_CLEARANCE.get(scene.roles[i])
+    if rule is None:
+        return None
+    side, needed, label = rule
+    criterion, tight, blocked = C.USE_SPACE[scene.roles[i]]
+    return _UseRule(side, needed, label, criterion, tight, blocked)
+
+
 @dataclass
 class _UseSpace:
     """How much of the space piece `index` needs to be used is free, on its better side."""
 
     index: int
-    criterion: C.Criterion
-    label: str
-    needed: float
+    rule: _UseRule
     got: float          # 면 전체가 트인 깊이
     clear: float        # 기준 깊이까지 이어서 트인 폭
     blockers: list[int]
@@ -318,24 +360,33 @@ class _UseSpace:
 
     @property
     def level(self) -> str:
-        if self.got >= self.needed - 1e-9:
+        rule = self.rule
+        if self.got < rule.opens - rule.slack - 1e-9:
+            return C.FAIL  # 서랍·문이 끝까지 나올 자리가 없다.
+        if self.got >= rule.needed - rule.slack - 1e-9:
             return C.OK
-        if self.clear >= self.needed - 1e-9:
+        if self.clear >= rule.needed - 1e-9:
             return C.CAUTION  # 면 일부만 막혀 기준 깊이만큼의 폭이 트여 있으면 쓸 수는 있다.
-        return C.FAIL if self.got <= 1e-9 else C.CAUTION
+        return C.FAIL if self.got <= rule.slack + 1e-9 else C.CAUTION
+
+    @property
+    def message(self) -> str:
+        return self.rule.blocked if self.level == C.FAIL else self.rule.tight
 
     @property
     def detail(self) -> str:
-        if self.got < self.needed - 1e-9 and self.clear >= self.needed - 1e-9:
-            return f"{self.label} 공간 일부가 막혔어요 (트인 폭 {round(self.clear * 100)}cm, 기준 {round(self.needed * 100)}cm)"
-        return f"{self.label} 공간 {round(self.got * 100)}cm (기준 {round(self.needed * 100)}cm)"
+        label, needed = self.rule.label, self.rule.needed
+        limit = f"기준 {round(needed * 100)}cm" + (", 제품 치수를 몰라 대표값" if self.rule.criterion.estimated else "")
+        if self.got < needed - 1e-9 and self.clear >= needed - 1e-9:
+            return f"{label} 공간 일부가 막혔어요 (트인 폭 {round(self.clear * 100)}cm, {limit})"
+        return f"{label} 공간 {round(self.got * 100)}cm ({limit})"
 
 
 def _use_space(scene: _Scene, i: int) -> _UseSpace | None:
-    rule = USE_CLEARANCE.get(scene.roles[i])
-    if rule is None or scene.optimizer._is_wall_mounted(i):
+    rule = use_rule(scene, i)
+    if rule is None:
         return None
-    side, needed, label = rule
+    side, needed = rule.side, rule.needed
     item = scene.items[i]
     front = scene.optimizer._world_front(item, float(scene.coords[i, 3]))
     lateral = np.array([-front[1], front[0]])
@@ -344,18 +395,16 @@ def _use_space(scene: _Scene, i: int) -> _UseSpace | None:
     best = None
     for d in directions:
         depths, width, blockers = _face_profile(
-            scene.optimizer, i, scene.coords, scene.footprints, d, needed, scene.related
+            scene.optimizer, i, scene.coords, scene.footprints, d, needed, scene.related, rule.exact
         )
-        got, clear = min(depths), _clear_width(depths, width, needed)
-        key = (got >= needed - 1e-9, clear >= needed - 1e-9, got, clear)
+        got, clear = min(depths), _clear_width(depths, width, needed - rule.slack)
+        key = (got >= needed - rule.slack - 1e-9, clear >= needed - 1e-9, got, clear)
         if best is None or key > best[0]:
             best = (key, d, got, clear, blockers)
     _, direction, got, clear, blockers = best
     return _UseSpace(
         index=i,
-        criterion=C.USE_SPACE[scene.roles[i]][0],
-        label=label,
-        needed=needed,
+        rule=rule,
         got=got,
         clear=clear,
         blockers=blockers,
@@ -421,9 +470,8 @@ def _judge(scene: _Scene, focus_id: str | None) -> dict[str, Any]:
         use = _use_space(scene, i)
         if use is None or use.level == C.OK:
             continue
-        _, tight_message, blocked_message = C.USE_SPACE[scene.roles[i]]
         issues.append(_issue(
-            use.criterion, use.level, blocked_message if use.level == C.FAIL else tight_message, use.detail,
+            use.rule.criterion, use.level, use.message, use.detail,
             [ids[i], *(ids[j] for j in use.blockers)], use.zone,
         ))
 
@@ -456,7 +504,7 @@ def zones_problem(problem: dict[str, Any]) -> dict[str, Any]:
             "identifier": scene.ids[i],
             "name": scene.names[i],
             "level": use.level,
-            "rule": _rule(use.criterion),
+            "rule": _rule(use.rule.criterion),
             "free_m": round(use.got, 2),
             "clear_width_m": round(use.clear, 2),
             "blocked_by": [scene.ids[j] for j in use.blockers],

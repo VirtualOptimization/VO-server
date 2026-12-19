@@ -9,6 +9,8 @@ class CheckRequest(BaseModel):
     version_id: int = Field(description="판정할 배치의 기준 버전 (GET /api/rooms/{room_id} 의 버전 id)")
     # POST /api/rooms/{room_id}/versions 와 같은 형식: iOS는 ios_objects, Unity는 objects.
     # 새 가구는 {"identifier", "operation": "create", "category", "center", "dimensions", "rotation"} 로 보낸다.
+    # 새 가구든 있던 가구든 "usage": {"kind", "opening", "drawer_m", "door_leaf_m"}를 붙이면
+    # 그 가구 종류의 기준과 제품 치수로 판정한다 (형식: server/fit/furniture_rules.py FurnitureUsage).
     ios_objects: list[dict[str, Any]] | None = Field(default=None, description="iOS(RoomPlan) 좌표의 변경 목록")
     objects: list[dict[str, Any]] | None = Field(default=None, description="Unity 좌표의 변경 목록")
     focus_identifier: str | None = Field(
@@ -27,6 +29,7 @@ class Rule(BaseModel):
     title: str
     source: str
     value_m: float | None = None
+    estimated: bool = Field(default=False, description="제품 치수를 몰라 대표값으로 계산했으면 true")
 
 
 Level = Literal["fail", "caution", "ok"]
@@ -43,10 +46,21 @@ class Issue(BaseModel):
     rule: Rule
 
 
+class MissingInput(BaseModel):
+    identifier: str
+    field: Literal["opening", "drawer_m", "door_leaf_m"] | None = Field(
+        description="사용자에게 물어볼 usage 값. null이면 이 가구에 맞는 기준이 없음"
+    )
+    message: str = Field(description="앱에 보여 줄 문장")
+
+
 class CheckResponse(BaseModel):
     level: Level = Field(description="fail=빨강(안 돼요), caution=노랑(불편해요), ok=초록(괜찮아요)")
     message: str = Field(description="안내 한 줄: 가장 중요한 문제 하나")
     issues: list[Issue] = Field(description="중요한 순서로 정렬")
+    missing: list[MissingInput] = Field(
+        default_factory=list, description="usage를 보낸 가구 중 정확히 판정하려면 더 필요한 값"
+    )
     coordinate_space: Literal["ios", "unity"]
     elapsed_ms: float
 
