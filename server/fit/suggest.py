@@ -311,14 +311,15 @@ def suggest_problem(problem: dict[str, Any], focus_id: str, deadline_s: float = 
         verdict, message = MOVE_OTHERS, suggestions[0]["message"]
     elif before["level"] == C.CAUTION:
         verdict, message = FITS, before["message"]
-    elif places and not places[0]["distance_m"]:
-        verdict, message = NO_FIT, places[0]["message"]
     elif places:
         verdict, message = NO_FIT, "여기는 안 되지만 다른 자리에는 들어가요"
     elif search.expired():
         verdict, message = NO_FIT, "시간 안에 들어갈 자리를 찾지 못했어요"
     else:
         verdict, message = NO_FIT, "다른 가구를 그대로 두고 들어갈 자리를 찾지 못했어요"
+    # 제자리에서 돌리기만 하면 되면, 다른 가구를 옮기라는 말보다 먼저 알려준다.
+    if verdict != FITS and places and not places[0]["distance_m"]:
+        message = places[0]["message"]
     return {
         "verdict": verdict,
         "message": message,

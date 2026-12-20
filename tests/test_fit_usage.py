@@ -180,6 +180,9 @@ def test_suggest_turns_a_piece_that_faces_the_wrong_way(api, space, key):  # noq
     assert body["before"]["level"] == "fail"
     place = body["places"][0]
     assert place["message"] == "180° 돌려 놓으면 들어가요"
+    # 침대를 옮기는 안도 있지만, 대표 문장은 더 쉬운 쪽을 알려준다.
+    assert body["suggestions"] and body["verdict"] == "move_others"
+    assert body["message"] == place["message"]
     assert place["distance_m"] == 0 and place["turn_deg"] == 180 and place["offset"] == [0.0, 0.0]
     after = _check(client, {**box, "center": place["center"], "rotation": place["rotation"]}, key=key)
     assert after["level"] == "ok"
