@@ -82,7 +82,7 @@ class FurnitureCatalogResponse(BaseModel):
 class CatalogResolveRequestItem(BaseModel):
     identifier: str
     category: str
-    model_file_name: str
+    model_file_name: str | None = None  # 스캔에 모델이 없으면 null
 
 
 class CatalogResolveRequest(BaseModel):
