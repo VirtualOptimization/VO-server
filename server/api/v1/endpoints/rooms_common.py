@@ -38,6 +38,13 @@ CATALOG_VARIANT_BY_FILENAME = {
     "CoffeeTable_lshaped": "CoffeeTable_lShaped",
 }
 
+# 스캔에 모델이 적혀 있지 않은 가구에 주는 기본 모델. 수납가구를 서랍장으로 보이게 하는 것은 팀 결정이다.
+DEFAULT_MODEL_KEY_BY_CATEGORY = {
+    "bed": "Bed/bed_pillow.rooms.usdc",
+    "storage": "Storage/Dresser/dresser_closed.rooms.usdc",
+}
+
+
 def _safe_s3_segment(value: str | None, fallback: str) -> str:
     source = value or fallback
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", source).strip("._-")
@@ -148,6 +155,46 @@ def _find_model_asset_url(asset_urls: dict[str, str], model_key: str | None) -> 
         if PurePosixPath(candidate_key).name.lower() == filename
     ]
     return matches[0] if len(matches) == 1 else None
+
+
+def _default_model_key(obj: dict[str, Any]) -> str | None:
+    """모델이 없는 가구의 기본 model_key. 이미 다른 모델이 있으면 None."""
+    default_key = DEFAULT_MODEL_KEY_BY_CATEGORY.get(str(obj.get("category") or "").lower())
+    current = obj.get("model_key")
+    if default_key is None or not current:
+        return default_key
+    # 앱이 응답의 기본 모델을 편집본에 저장해 다시 보낸 경우도 같은 모델로 본다.
+    same_file = PurePosixPath(current).name.lower() == PurePosixPath(default_key).name.lower()
+    return default_key if same_file else None
+
+
+async def _fill_default_models(
+    objects: list[dict[str, Any]],
+    model_urls: dict[str, str],
+    model_usdz_urls: dict[str, str],
+) -> None:
+    """모델이 없는 침대·수납가구에 기본 모델을 채우고 URL 맵에도 더한다 (인자를 직접 바꾼다).
+
+    저장된 JSON은 그대로 두고 응답에만 적용하므로 이전에 저장한 방에도 나온다.
+    S3에 파일이 없는 모델은 채우지 않아, 앱이 지금처럼 직접 그린다.
+    """
+    targets = [(obj, key) for obj in objects if (key := _default_model_key(obj))]
+    keys = sorted({key for _, key in targets})
+    if not keys:
+        return
+
+    stems = [f"{CATALOG_PREFIX}/{key.removesuffix('.usdc')}" for key in keys]
+    found = await asyncio.gather(*(head_object(stem + ext) for stem in stems for ext in (".glb", ".usdz")))
+    for i, (key, stem) in enumerate(zip(keys, stems)):
+        if found[2 * i] is not None:
+            model_urls[key] = generate_presigned_url(f"{stem}.glb")
+        if found[2 * i + 1] is not None:
+            model_usdz_urls[key] = generate_presigned_url(f"{stem}.usdz")
+
+    for obj, key in targets:
+        if key in model_urls or key in model_usdz_urls:
+            obj["model_key"] = key
+            obj["modelFileName"] = obj.get("modelFileName") or PurePosixPath(key).name
 
 
 def _attach_model_asset_urls(
