@@ -168,6 +168,11 @@ def _default_model_key(obj: dict[str, Any]) -> str | None:
     return default_key if same_file else None
 
 
+def _default_model_asset_key(default_key: str, extension: str) -> str:
+    """기본 모델의 model_key → S3 key"""
+    return f"{CATALOG_PREFIX}/{default_key.removesuffix('.usdc')}{extension}"
+
+
 async def _fill_default_models(
     objects: list[dict[str, Any]],
     model_urls: dict[str, str],
@@ -183,13 +188,12 @@ async def _fill_default_models(
     if not keys:
         return
 
-    stems = [f"{CATALOG_PREFIX}/{key.removesuffix('.usdc')}" for key in keys]
-    found = await asyncio.gather(*(head_object(stem + ext) for stem in stems for ext in (".glb", ".usdz")))
-    for i, (key, stem) in enumerate(zip(keys, stems)):
-        if found[2 * i] is not None:
-            model_urls[key] = generate_presigned_url(f"{stem}.glb")
-        if found[2 * i + 1] is not None:
-            model_usdz_urls[key] = generate_presigned_url(f"{stem}.usdz")
+    assets = [(urls, key, _default_model_asset_key(key, extension))
+              for key in keys for urls, extension in ((model_urls, ".glb"), (model_usdz_urls, ".usdz"))]
+    found = await asyncio.gather(*(head_object(asset_key) for _, _, asset_key in assets))
+    for (urls, key, asset_key), metadata in zip(assets, found):
+        if metadata is not None:
+            urls[key] = generate_presigned_url(asset_key)
 
     for obj, key in targets:
         if key in model_urls or key in model_usdz_urls:

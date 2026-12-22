@@ -15,6 +15,8 @@ from server.api.v1.endpoints.rooms_common import (
     _attach_model_asset_urls,
     _catalog_db_model_key,
     _catalog_model_key,
+    _default_model_asset_key,
+    _default_model_key,
     _fill_default_models,
     _get_catalog_model_asset_urls,
     _resolve_prefixes,
@@ -439,8 +441,14 @@ async def get_furniture_catalog():
 @router.post("/catalog/resolve", response_model=CatalogResolveResponse)
 async def resolve_catalog_models(request: CatalogResolveRequest):
     async def resolve_one(item) -> CatalogResolveResultItem:
-        glb_key = _catalog_model_key(item.category, item.model_file_name)
-        usdz_key = glb_key.removesuffix(".glb") + ".usdz"
+        # 저장된 방과 같은 규칙: 모델이 없는 침대·수납가구는 기본 모델로 보여준다.
+        default_key = _default_model_key({"category": item.category, "model_key": item.model_file_name})
+        if default_key:
+            usdz_key = _default_model_asset_key(default_key, ".usdz")
+        elif item.model_file_name:
+            usdz_key = _catalog_model_key(item.category, item.model_file_name).removesuffix(".glb") + ".usdz"
+        else:
+            return CatalogResolveResultItem(identifier=item.identifier, usdz_url=None)
         if await head_object(usdz_key):
             return CatalogResolveResultItem(
                 identifier=item.identifier,

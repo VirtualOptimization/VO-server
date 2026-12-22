@@ -5,6 +5,8 @@ from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from server.api.v1.endpoints import rooms, rooms_common
 from shared.models import Room, User, Version
@@ -95,3 +97,20 @@ def test_version_detail_fills_both_lists_of_an_already_saved_room(s3, monkeypatc
             "bed-1": BED, "dresser-1": DRESSER, "shelf-1": SHELF}
         assert all(o["usdz_url"] and o["glb_url"] for o in objects)
     assert set(result.model_usdz_urls) == {BED, DRESSER, SHELF}
+
+
+def test_preview_before_saving_uses_the_same_defaults(s3):
+    app = FastAPI()
+    app.include_router(rooms.router, prefix="/rooms")
+    items = [("bed", "bed", None), ("no-name", "storage", ""), ("shelf", "storage", "shelf_vertical.rooms.usdc"),
+             ("missing", "storage", "not_uploaded.rooms.usdc"), ("fridge", "refrigerator", None)]
+    objects = [{"identifier": i, "category": c, "model_file_name": m} for i, c, m in items]
+    objects.append({"identifier": "omitted", "category": "storage"})
+
+    response = TestClient(app).post("/rooms/catalog/resolve", json={"objects": objects})
+
+    assert response.status_code == 200
+    dresser = "signed:asset/Storage/Dresser/dresser_closed.rooms.usdz"
+    assert {r["identifier"]: r["usdz_url"] for r in response.json()["results"]} == {
+        "bed": "signed:asset/Bed/bed_pillow.rooms.usdz", "no-name": dresser, "omitted": dresser,
+        "shelf": "signed:asset/Storage/Shelf/shelf_vertical.rooms.usdz", "missing": None, "fridge": None}
