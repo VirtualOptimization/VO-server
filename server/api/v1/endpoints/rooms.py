@@ -15,6 +15,7 @@ from server.api.v1.endpoints.rooms_common import (
     _attach_model_asset_urls,
     _catalog_db_model_key,
     _catalog_model_key,
+    _fill_default_models,
     _get_catalog_model_asset_urls,
     _resolve_prefixes,
     _user_s3_segment,
@@ -340,6 +341,7 @@ async def build_version_detail(
 
     ios_objects = _get_room_objects_with_model_ids(db, ios_key) if ios_key else []
     objects = _get_room_objects_with_model_ids(db, unity_key) if unity_key else []
+    await _fill_default_models(objects + ios_objects, model_urls, model_usdz_urls)
 
     return _to_version_detail_response(
         version,
@@ -558,8 +560,9 @@ async def get_origin_assets(room_id: int, current_user: User = Depends(get_curre
         ios_objects = []
         if unity_data_exists:
             objects = _get_room_objects_with_model_ids(db, unity_data_key)
-            objects = _attach_model_asset_urls(objects, model_urls, model_usdz_urls)
         ios_objects = _get_room_objects_with_model_ids(db, data_key)
+        await _fill_default_models(objects + ios_objects, model_urls, model_usdz_urls)
+        objects = _attach_model_asset_urls(objects, model_urls, model_usdz_urls)
         ios_objects = _attach_model_asset_urls(ios_objects, model_urls, model_usdz_urls)
 
         return VersionAssetsResponse(
@@ -621,8 +624,9 @@ async def get_optimized_assets(room_id: int, current_user: User = Depends(get_cu
         ios_objects = []
         if unity_data_exists:
             objects = _get_room_objects_with_model_ids(db, unity_data_key)
-            objects = _attach_model_asset_urls(objects, model_urls, model_usdz_urls)
         ios_objects = _get_room_objects_with_model_ids(db, data_key)
+        await _fill_default_models(objects + ios_objects, model_urls, model_usdz_urls)
+        objects = _attach_model_asset_urls(objects, model_urls, model_usdz_urls)
         ios_objects = _attach_model_asset_urls(ios_objects, model_urls, model_usdz_urls)
 
         return VersionAssetsResponse(
